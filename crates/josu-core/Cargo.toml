@@ -1,0 +1,15 @@
+[package]
+name = "josu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# rlib for Rust users, cdylib + staticlib so C/C++ can link against josu_core.
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+minacalc-rs = "=515.3.0"
+rosu-pp = "4"

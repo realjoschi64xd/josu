@@ -1,0 +1,14 @@
+[package]
+name = "josu-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "josu"
+path = "src/main.rs"
+
+[dependencies]
+josu-core = { path = "../josu-core" }
+serde.workspace = true
+serde_json.workspace = true

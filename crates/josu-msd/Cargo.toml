@@ -1,0 +1,14 @@
+[package]
+name = "josu-msd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "josu-msd"
+path = "src/main.rs"
+
+[dependencies]
+minacalc-rs = "=515.3.0"
+serde.workspace = true
+serde_json.workspace = true

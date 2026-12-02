@@ -1,0 +1,112 @@
+# josu
+
+osu!mania companion toolkit in Rust, with a C API. First feature: **dan estimates for your whole library**, using [DanOverlay](https://github.com/acarranzao1a-png/Dan-Overlay)'s estimator (MIT).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/josu-core` | Library: `.osu` reader, stable/lazer library scan, dan engine (`danov/` = native port), C ABI (`ffi.rs`) |
+| `crates/josu-app` | `josu-app` desktop app (egui): library table and a Settings tab for folders |
+| `crates/josu-cli` | `josu` command-line tool |
+| `crates/josu-msd` | MinaCalc v515 (Etterna MSD) built from source; replaces DanOverlay's prebuilt `msd.exe` |
+| `include/josu.h` | C header for `josu_core.dll` / `josu_core.lib` |
+| `sidecar/dan_sidecar.py` | Optional: runs DanOverlay's Python `analyze_map()` over stdin/stdout JSON |
+| `tools/parity` | Dumps DanOverlay's intermediate values and compares the native port against them |
+| `third_party/Dan-Overlay` | DanOverlay source (git clone) |
+
+## How dans are computed
+
+`crates/josu-core/src/danov` is a Rust port of DanOverlay's estimator: the parser, features, Sunny SR, biomech strain, MinaCalc MSD (linked in-process), the ISOR engine with its ridge/RBF/tree models, the legacy SR-ruler engine, and the Celestial, Signicial, Shoegazer, LN Course and 7K rulers. It needs no Python and runs no external programs. Model files are compiled into the library.
+
+Routing is the same as DanOverlay's default: ISOR for 4K maps with LN ratio <= 0.18, the legacy engine for 7K and LN-heavy maps.
+
+The port reproduces Python's float behaviour (`round()`, `sum()`, NumPy's pairwise sums and percentiles) so results come out identical rather than merely close:
+
+| Check | Maps | Identical |
+|---|---|---|
+| Dan-course maps, every intermediate stage (`tools/parity`) | 319 | 319 |
+| Random library sample (249 4K, 50 7K) | 299 | 299 |
+| Whole stable library vs the sidecar, all dan sets | 5,589 | 5,588 (the other one is a sidecar MSD failure) |
+
+The full library (about 10,000 maps) rates in about a minute with `--all-sets`, against several minutes for the sidecar.
+
+The native engine only rates at 1.0x. For rates, `--engine sidecar` still runs DanOverlay's Python code: one Python process per worker, with maps sent and results returned as JSON lines.
+
+DanOverlay's prebuilt `.exe` files (`msd.exe`, `msd527.exe`, `qsr.exe`) are **not** run by default. MSD comes from `josu-msd.exe` instead. Set `JOSU_ALLOW_DANOVERLAY_BINARIES=1` to use DanOverlay's own binaries.
+
+Accuracy on the dan-course maps in one local library (154 maps whose difficulty name gives their Reform dan):
+
+| MSD source | Exact tier | Within 1 tier |
+|---|---|---|
+| none | 26% | 80% |
+| `josu-msd`, goal 0.93, raw MSD (default) | 60% | 95% |
+| `josu-msd`, goal 1.0, SSR | 40% | 88% |
+
+`josu-msd` reads `JOSU_MSD_GOAL` / `JOSU_MSD_MODE` when DanOverlay calls it with no arguments.
+
+Dan sets returned:
+- **Reform** (1st–10th, Alpha–Kappa) and **Celestial**: always.
+- **Signicial**, **Shoegazer**, **LN Course**: on LN-heavy maps always, on other 4K maps with `--all-sets`.
+- **7K tiers** (0th–10th, Gamma, Azimuth, Zenith, Stellium): on 7K maps (`--keys 7` or `--keys 0`).
+
+## Build
+
+Needs Rust and LLVM (libclang, for building MinaCalc). The DanOverlay checkout and Python 3 with `numpy` are only needed for `--engine sidecar` and `tools/parity`.
+
+```powershell
+git clone --depth 1 https://github.com/acarranzao1a-png/Dan-Overlay.git third_party/Dan-Overlay
+cargo build --release
+```
+
+## Desktop app
+
+Open `target\release\josu-app.exe`, or the `josu` shortcut on the desktop.
+
+- **Settings**: the library folders. On first launch josu fills these in by checking the default osu! locations and the same paths on other drives. You can add or remove folders, or re-run "Detect automatically". For stable, pick the `Songs` folder; for lazer, pick the `files` folder. Picking the `osu!` / `osu` folder above either one also works. This tab also has the key count, dan sets, parallel jobs and rate-on-launch options.
+- **Etterna / StepMania**: add your Etterna `Songs` folder in Settings (josu finds `C:\Games\Etterna\Songs` and the usual install folders on its own). Every `.sm` / `.ssc` chart is converted to an osu!mania file in `%APPDATA%\josu\etterna`, using StepMania timing (offset, BPM changes, stops, delays, warps, fakes). They then get dans, MSD and osu! stars and are playable like any other map, at constant scroll speed as in Etterna. josu's MSD matches Etterna's own on average (median difference 0.03 over 1,033 charts), but single charts can differ by a few points because josu uses a different MinaCalc version than Etterna 0.75. The CLI takes `--etterna <DIR>`.
+- **Quaver**: add your Quaver `Songs` folder in Settings (josu finds Quaver in your Steam libraries on its own). Every `.qua` chart (4K and 7K) is converted to an osu!mania file in `%APPDATA%\josu\quaver`, rated like any other map and shown with Game = Quaver. 4K charts are playable with Quaver's scroll speeds: SVs carry over BPM changes as in Quaver, `BPMDoesNotAffectScrollVelocity` and the initial scroll velocity are honoured, and stops (SV 0) and reverse scroll (negative SV) work. The exact speeds go in a `[JosuScroll]` section of the converted file, which osu! ignores. Timing groups (per-note scroll speeds) aren't supported; those charts use the map's main scroll speeds. Judging uses the osu!mania or Etterna rules you choose, not Quaver's. The CLI takes `--quaver <DIR>`.
+- **Library**: every rated map, with search, a dan filter and sortable columns. Stars is osu!'s own star rating: lazer's current algorithm, computed with `rosu-pp`. MSD is Etterna's overall MSD; hover it to see the per-skillset values. Right-click a difficulty to show it in Explorer or copy its path. "Export CSV…" writes the same CSV as the CLI.
+
+- **Skin & play**: the built-in 4K player and its skin. Double-click a difficulty in the Library (or right-click → Play) to play it. You get osu!mania's OD timing windows (MAX/300/200/100/50/miss), long notes, combo, accuracy, a hit-error bar, and a results screen with grade, mean error and unstable rate. Notes follow the map's SV and BPM changes like osu!mania (speed = BPM ÷ the map's main BPM × SV); turn that off for constant speed. F3/F4 change scroll speed while playing; Space skips a long intro or break (when the next note is 5 s or more away, it jumps to 1.5 s before it); Esc quits; R retries from the results. Judging is selectable: **osu!mania** at each map's own OD or a fixed OD 0–10, or **Etterna** at J4–J8 or Justice (J9), with Etterna's windows (Marvelous 22.5 / Perfect 45 / Great 90 / Good 135 ms at J4, scaled by the judge; Bad stays 180 ms), Wife3 accuracy, Etterna grades (AA, AAA, …), Good/Bad/Miss breaking combo, and holds judged OK/NG (letting go more than 250 ms early drops the hold). Keys (default D F J K), scroll speed, audio offset and volume are set here and are the same for every skin.
+  - The **josu skin** is colours and sizes you can edit here, with a live preview. "Import osu! skin…" takes an osu! skin folder and copies its 4K `[Mania]` settings (column widths, spacing, hit position, colours) and its note, long-note and key images into a new josu skin. Skins are stored in `%APPDATA%\josu\skins`.
+  - "Try it" (or `josu-app --demo`) plays a 30-second test chart with no music.
+  - `josu-app --play <map.osu>` opens straight into a map.
+  - Music comes from the song folder. lazer has no song folders: it stores every file under the hash of its contents, so for lazer maps josu reads which file is the set's audio from lazer's database (`client.realm`, read-only, on the first lazer play). If that fails, it borrows the audio from a stable copy of the same song.
+  - vsync is off and the player runs at up to 1000 fps, so key presses are timed within about 1 ms and the picture isn't held back a refresh.
+  - The note clock follows the music's real playback position, so a slow audio start or a stutter can't put notes out of sync. The audio offset is global and shifts only the judging: a positive offset judges your presses that much earlier, while the notes stay on the music. That way it fixes consistently late hits whether you play by ear or by sight. With "Adjust after each play" on (the default), every play with at least 100 hits moves it halfway toward your median hit error (the median, so a tired, late stretch doesn't skew it) (at most 30 ms per play), and the results screen shows the change. This also absorbs josu's own output and input latency, which osu! compensates for internally, so your josu offset can differ from your osu! one.
+
+- **Overlays (tosu-compatible)**: while josu is open it serves the same live data API as [tosu](https://github.com/tosuapp/tosu), so stream overlays and apps made for tosu or gosumemory show josu's current map and play: state (song select / playing / results), title, mapper, difficulty, stars, BPM, OD/HP, hits (MAX/300/200/100/50/miss as geki/300/katu/100/50/0), combo, accuracy, rank, unstable rate, hit errors, live pp and FC pp (rosu-pp), key counts, and the map's background, audio and `.osu` file. Endpoints: `ws://127.0.0.1:24050/ws` and `/json` (v1), `ws://127.0.0.1:24050/websocket/v2` and `/json/v2` (v2), `/files/beatmap/background|audio|file`. tosu reads osu!'s memory, so it can't see josu itself; if tosu is running it holds port 24050, josu uses 24051 instead and takes over 24050 once tosu closes. The Settings tab shows the address.
+
+Settings and caches live in `%APPDATA%\josu`. They are kept apart from the CLI's caches, so the app's first run rates the whole library once (about a minute). After that, opening the app only rates maps added since the last run.
+
+## Command line
+
+```powershell
+.\target\release\josu.exe dans --jobs 6
+```
+
+Scans the default osu! stable and lazer locations, rates every 4K map and writes `dans.csv` sorted by dan. Results are cached in `dans_cache.jsonl`, so re-runs only rate new or changed maps. The library scan is cached in `josu_scan_cache.jsonl`: lazer names files by content hash, so each file is only opened once, ever. A re-scan of about 16,000 maps takes under a second.
+
+Useful flags: `--songs <DIR>`, `--lazer <DIR>`, `--keys 7`, `--all-sets`, `--engine sidecar`, `--limit 50`, `--out file.csv`. Run `josu dans --help` for all of them.
+
+## C API
+
+```c
+#include "josu.h"
+JosuDan *d = josu_dan_open_native();          /* or josu_dan_open(root, python) for the sidecar */
+char *json = josu_dan_analyze(d, "C:/maps/map.osu", 1.0);   /* josu_dan_analyze_all for every set */
+/* {"ok":true,"dan":{"reform":"7th Dan","dp":7.38,"celestial":"Mastery I",...},"raw":{...}} */
+josu_string_free(json);
+josu_dan_close(d);
+```
+
+## Parity check
+
+```powershell
+python tools/parity/dump_reference.py . tools/parity/data/maps.txt tools/parity/data/reference.jsonl
+cargo run --release -p josu-core --example parity_dump -- tools/parity/data/maps.txt tools/parity/data/native.jsonl
+python tools/parity/compare.py tools/parity/data/reference.jsonl tools/parity/data/native.jsonl
+```
+
+`compare.py` lists every stage value that differs between Python and Rust. It prints nothing beyond the summary line when they all match.

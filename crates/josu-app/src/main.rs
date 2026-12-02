@@ -1,0 +1,1736 @@
+//! josu desktop app: rate your osu!mania library and browse the dans.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
+
+mod chart;
+mod live;
+mod play;
+mod realm;
+mod skin;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+
+use eframe::egui;
+use egui_extras::{Column, TableBuilder};
+use josu_core::batch::{self, Event, Options, Rated, Source, SourceKind};
+use josu_core::library;
+use serde::{Deserialize, Serialize};
+
+fn data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ".".into());
+    base.join("josu")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    stable: Vec<PathBuf>,
+    lazer: Vec<PathBuf>,
+    /// Etterna / StepMania Songs folders.
+    etterna: Vec<PathBuf>,
+    /// Etterna folders were looked for once (older settings files predate them).
+    etterna_detected: bool,
+    /// Quaver Songs folders.
+    quaver: Vec<PathBuf>,
+    /// Quaver folders were looked for once.
+    quaver_detected: bool,
+    /// 0 = all key counts.
+    keys: u8,
+    all_sets: bool,
+    jobs: usize,
+    rate_on_start: bool,
+    /// Hide filler difficulties packs ship so they show in the song list
+    /// ("delete this", a handful of notes over the whole audio).
+    hide_fillers: bool,
+    /// Player key per column (egui key names).
+    play_keys: [String; 4],
+    /// Ms a note takes to fall from the top to the hit line.
+    scroll_ms: f64,
+    /// Positive = notes later.
+    offset_ms: f64,
+    /// Nudge offset_ms toward the mean hit error after each play.
+    auto_offset: bool,
+    volume: f32,
+    skin: String,
+    /// Follow the map's BPM changes and SV.
+    sv: bool,
+    /// Judging rules: "osu" or "etterna".
+    rules: String,
+    /// osu! rules: use each map's own OD instead of `od`.
+    map_od: bool,
+    od: f64,
+    /// Etterna rules: judge 4-9 (9 = Justice).
+    judge: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            stable: vec![],
+            lazer: vec![],
+            etterna: vec![],
+            etterna_detected: false,
+            quaver: vec![],
+            quaver_detected: false,
+            keys: 4,
+            all_sets: true,
+            jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            rate_on_start: true,
+            hide_fillers: true,
+            play_keys: ["D", "F", "J", "K"].map(String::from),
+            scroll_ms: 450.0,
+            offset_ms: 0.0,
+            auto_offset: true,
+            volume: 0.6,
+            skin: "josu".into(),
+            sv: true,
+            rules: "osu".into(),
+            map_od: true,
+            od: 8.0,
+            judge: 4,
+        }
+    }
+}
+
+const DEFAULT_KEYS: [egui::Key; 4] = [egui::Key::D, egui::Key::F, egui::Key::J, egui::Key::K];
+
+fn load_skin(name: &str) -> skin::Skin {
+    skin::Skin::load(name).unwrap_or_default()
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        data_dir().join("settings.json")
+    }
+
+    fn load() -> Option<Self> {
+        let s = std::fs::read_to_string(Self::path()).ok()?;
+        serde_json::from_str(&s).ok()
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(data_dir())?;
+        std::fs::write(
+            Self::path(),
+            serde_json::to_string_pretty(self).unwrap_or_default(),
+        )
+    }
+
+    fn detect() -> Self {
+        let mut s = Settings::default();
+        for (_, p, lazer) in library::detect_locations() {
+            if lazer {
+                s.lazer.push(p)
+            } else {
+                s.stable.push(p)
+            }
+        }
+        s.etterna = library::detect_etterna();
+        s.etterna_detected = true;
+        s.quaver = library::detect_quaver();
+        s.quaver_detected = true;
+        s
+    }
+
+    fn options(&self) -> Options {
+        let sources = self
+            .stable
+            .iter()
+            .map(|p| Source {
+                label: "stable".into(),
+                path: p.clone(),
+                kind: SourceKind::Stable,
+            })
+            .chain(self.lazer.iter().map(|p| Source {
+                label: "lazer".into(),
+                path: p.clone(),
+                kind: SourceKind::Lazer,
+            }))
+            .chain(self.etterna.iter().map(|p| Source {
+                label: "etterna".into(),
+                path: p.clone(),
+                kind: SourceKind::Etterna,
+            }))
+            .chain(self.quaver.iter().map(|p| Source {
+                label: "quaver".into(),
+                path: p.clone(),
+                kind: SourceKind::Quaver,
+            }))
+            .collect();
+        let dir = data_dir();
+        Options {
+            sources,
+            keys: self.keys,
+            all_sets: self.all_sets,
+            jobs: self.jobs.max(1),
+            limit: None,
+            cache: dir.join(if self.all_sets {
+                "dans_cache_all.jsonl"
+            } else {
+                "dans_cache.jsonl"
+            }),
+            scan_cache: dir.join("scan_cache.jsonl"),
+            sidecar: None,
+        }
+    }
+}
+
+/// Accept the osu! folder or the Songs folder for stable.
+fn normalize_stable(p: PathBuf) -> PathBuf {
+    let songs = p.join("Songs");
+    if songs.is_dir() {
+        songs
+    } else {
+        p
+    }
+}
+
+/// Accept the lazer data folder or its `files` folder.
+fn normalize_lazer(p: PathBuf) -> PathBuf {
+    let files = p.join("files");
+    if files.is_dir() {
+        files
+    } else {
+        p
+    }
+}
+
+enum Msg {
+    Status(String),
+    Progress(usize, usize),
+    Done(Vec<Rated>, f32),
+}
+
+struct Job {
+    rx: mpsc::Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+    progress: (usize, usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Library,
+    Skin,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SortKey {
+    Dan,
+    Dp,
+    Stars,
+    Msd,
+    /// A dan set column, by its key in the result payload ("celestial", ...).
+    Set(&'static str),
+    Role,
+    Skill,
+    Keys,
+    Game,
+    Artist,
+    Title,
+    Difficulty,
+}
+
+/// Sort value of one cell. `None` (empty cell) always sorts last.
+#[derive(PartialEq, PartialOrd)]
+enum SortVal {
+    Num(f64),
+    Text(String),
+}
+
+/// Stand-in title for a map whose file has none: the stable song folder's name
+/// (what osu! stable shows), or a note that it's a lazer file.
+fn untitled_label(path: &std::path::Path) -> String {
+    let folder = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let lazer_store = folder.len() == 2 && folder.chars().all(|c| c.is_ascii_hexdigit());
+    if lazer_store || folder.is_empty() {
+        "no title (lazer file)".into()
+    } else {
+        format!("no title · folder: {folder}")
+    }
+}
+
+/// Position of a map within a dan set, from that set's `dp_*` value.
+/// A filler difficulty: fewer than 20 notes, shorter than 5 seconds, or under
+/// 0.3 notes per second over its length (a few notes stretched over a whole
+/// pack's audio). Not a 30 s ranked minimum: unranked packs, rate edits and
+/// dan test maps are often shorter and are real maps.
+/// Which game a map comes from.
+fn game_of(m: &josu_core::osu::MapInfo) -> &'static str {
+    match &m.source {
+        Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("qua")) => "Quaver",
+        Some(_) => "Etterna",
+        None => "osu!",
+    }
+}
+
+fn is_filler(r: &Rated) -> bool {
+    let d = r.result.as_ref().ok();
+    let notes = d
+        .and_then(|d| d.raw.get("note_count"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(r.map.notes as f64);
+    let secs = d
+        .and_then(|d| d.raw.get("duration_s"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    notes < 20.0 || (secs > 0.0 && (secs < 5.0 || notes / secs < 0.3))
+}
+
+/// MSD skillsets, highest first (empty when MinaCalc gave nothing).
+fn skillsets(d: &josu_core::dan::DanResult) -> Vec<(String, f64)> {
+    let mut v: Vec<(String, f64)> = d
+        .raw
+        .get("skillsets")
+        .and_then(|v| v.as_object())
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_f64()?)))
+                .filter(|(_, x)| *x > 0.0)
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v
+}
+
+/// The skillset the map's MSD comes from.
+fn top_skill(d: &josu_core::dan::DanResult) -> Option<String> {
+    skillsets(d).into_iter().next().map(|(k, _)| k)
+}
+
+fn skills_tooltip(d: &josu_core::dan::DanResult) -> Option<String> {
+    let v = skillsets(d);
+    (!v.is_empty()).then(|| {
+        v.iter()
+            .map(|(k, x)| format!("{k}: {x:.2}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+fn set_dp(d: &josu_core::dan::DanResult, set: &str) -> Option<f64> {
+    let obj = d.raw.get(set)?.as_object()?;
+    obj.iter()
+        .find(|(k, _)| k.starts_with("dp"))
+        .and_then(|(_, v)| v.as_f64())
+}
+
+/// A dropdown that narrows the library to one value ("All …" = no filter).
+fn filter_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    all: &str,
+    current: &mut Option<String>,
+    options: &[(String, usize)],
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(current.clone().unwrap_or_else(|| all.into()))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), all).clicked() {
+                *current = None;
+                changed = true;
+            }
+            for (label, n) in options {
+                let sel = current.as_deref() == Some(label.as_str());
+                if ui
+                    .selectable_label(sel, format!("{label}  ({n})"))
+                    .clicked()
+                {
+                    *current = Some(label.clone());
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+struct App {
+    tab: Tab,
+    settings: Settings,
+    settings_msg: String,
+    rated: Vec<Rated>,
+    summary: Vec<(String, usize)>,
+    failed: usize,
+    status: String,
+    job: Option<Job>,
+    search: String,
+    dan_filter: Option<String>,
+    role_filter: Option<String>,
+    skill_filter: Option<String>,
+    /// Roles / skills with how many maps have them (given the other filters).
+    role_counts: Vec<(String, usize)>,
+    skill_counts: Vec<(String, usize)>,
+    sort: SortKey,
+    sort_desc: bool,
+    view: Vec<usize>,
+    view_dirty: bool,
+    play: Option<play::Play>,
+    /// lazer's file table per `files` folder, read on the first lazer play.
+    lazer_files: Vec<(PathBuf, Result<realm::LazerFiles, String>)>,
+    /// tosu-compatible live data for overlays.
+    live: live::Live,
+    live_map: Option<live::MapState>,
+    live_attrs: Option<rosu_pp::any::DifficultyAttributes>,
+    live_beatmap: Option<rosu_pp::Beatmap>,
+    /// pp so far, cached by the judgements it was computed for.
+    live_pp: ([u32; 6], f64),
+    live_sent: std::time::Instant,
+    skin: skin::Skin,
+    textures: skin::Textures,
+    /// Column waiting for a key press in the Skin tab.
+    binding: Option<usize>,
+    skin_msg: String,
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    // Map titles and LN Course labels are often Japanese / Chinese / Korean.
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "C:\\Windows".into());
+    let candidates = [
+        "YuGothM.ttc",
+        "msgothic.ttc",
+        "meiryo.ttc",
+        "msyh.ttc",
+        "malgun.ttf",
+        "seguisym.ttf",
+    ];
+    for (i, name) in candidates.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(windir.join("Fonts").join(name)) {
+            let key = format!("fallback{i}");
+            fonts
+                .font_data
+                .insert(key.clone(), egui::FontData::from_owned(bytes));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push(key.clone());
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        let (settings, first_run) = match Settings::load() {
+            Some(mut s) => {
+                if !s.etterna_detected {
+                    s.etterna = library::detect_etterna();
+                    s.etterna_detected = true;
+                    let _ = s.save();
+                }
+                if !s.quaver_detected {
+                    s.quaver = library::detect_quaver();
+                    s.quaver_detected = true;
+                    let _ = s.save();
+                }
+                (s, false)
+            }
+            None => (Settings::detect(), true),
+        };
+        let mut app = App {
+            tab: if first_run {
+                Tab::Settings
+            } else {
+                Tab::Library
+            },
+            settings,
+            settings_msg: if first_run {
+                "Welcome! Check the folders josu found, add any that are missing, then press Save & rate.".into()
+            } else {
+                String::new()
+            },
+            rated: vec![],
+            summary: vec![],
+            failed: 0,
+            status: "Not rated yet.".into(),
+            job: None,
+            search: String::new(),
+            dan_filter: None,
+            role_filter: None,
+            skill_filter: None,
+            role_counts: vec![],
+            skill_counts: vec![],
+            sort: SortKey::Dan,
+            sort_desc: false,
+            view: vec![],
+            view_dirty: true,
+            play: None,
+            lazer_files: Vec::new(),
+            live: live::Live::start(),
+            live_map: None,
+            live_attrs: None,
+            live_beatmap: None,
+            live_pp: ([0; 6], 0.0),
+            live_sent: std::time::Instant::now(),
+            skin: skin::Skin::default(),
+            textures: skin::Textures::default(),
+            binding: None,
+            skin_msg: String::new(),
+        };
+        app.skin = load_skin(&app.settings.skin);
+        // `josu-app --demo` opens straight into the skin test chart.
+        // `josu-app --play <map.osu>` opens straight into that map.
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--demo") {
+            app.start_demo();
+        } else if let Some(p) = args
+            .iter()
+            .position(|a| a == "--play")
+            .and_then(|i| args.get(i + 1))
+        {
+            app.start_play(std::path::Path::new(p));
+        }
+        if !first_run && app.settings.rate_on_start && app.has_sources() {
+            app.start(&cc.egui_ctx);
+        }
+        app
+    }
+
+    fn has_sources(&self) -> bool {
+        !self.settings.stable.is_empty()
+            || !self.settings.lazer.is_empty()
+            || !self.settings.etterna.is_empty()
+            || !self.settings.quaver.is_empty()
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let opts = self.settings.options();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (c2, ctx2) = (cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let send = |m: Msg| {
+                let _ = tx.send(m);
+                ctx2.request_repaint();
+            };
+            let on_event = |e: Event| match e {
+                Event::Scanned { maps, path, .. } => send(Msg::Status(format!(
+                    "Found {maps} maps in {}",
+                    path.display()
+                ))),
+                Event::Planned {
+                    total,
+                    cached,
+                    todo,
+                } => {
+                    send(Msg::Status(format!(
+                        "{total} maps: {cached} already rated, analyzing {todo}…"
+                    )));
+                    send(Msg::Progress(0, todo));
+                }
+                Event::Progress { done, total } => {
+                    if done % 10 == 0 || done == total {
+                        send(Msg::Progress(done, total));
+                    }
+                }
+                Event::Warning(w) => send(Msg::Status(w)),
+            };
+            let rated = batch::run(&opts, &on_event, &c2);
+            send(Msg::Done(rated, t0.elapsed().as_secs_f32()));
+        });
+        self.status = "Scanning library…".into();
+        self.job = Some(Job {
+            rx,
+            cancel,
+            progress: (0, 0),
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &mut self.job else { return };
+        let mut done = None;
+        while let Ok(m) = job.rx.try_recv() {
+            match m {
+                Msg::Status(s) => self.status = s,
+                Msg::Progress(d, t) => job.progress = (d, t),
+                Msg::Done(r, secs) => done = Some((r, secs)),
+            }
+        }
+        if let Some((rated, secs)) = done {
+            let stopped = job.cancel.load(Ordering::Relaxed);
+            self.failed = rated.iter().filter(|r| r.result.is_err()).count();
+            self.summary = batch::summary(&rated);
+            let ok = rated.len() - self.failed;
+            self.status = format!(
+                "{ok} maps rated{} in {secs:.1}s{}",
+                if self.failed > 0 {
+                    format!(", {} skipped (out of range or unreadable)", self.failed)
+                } else {
+                    String::new()
+                },
+                if stopped { " (stopped early)" } else { "" }
+            );
+            self.rated = rated;
+            self.job = None;
+            self.view_dirty = true;
+        }
+    }
+
+    fn rebuild_view(&mut self) {
+        let q = self.search.to_lowercase();
+        let matches = |want: &Option<String>, have: Option<&str>| {
+            want.as_deref().is_none_or(|w| have == Some(w))
+        };
+        let mut roles: HashMap<String, usize> = HashMap::new();
+        let mut skills: HashMap<String, usize> = HashMap::new();
+        let mut v: Vec<usize> = Vec::new();
+        for (i, r) in self.rated.iter().enumerate() {
+            let Ok(d) = &r.result else { continue };
+            if self.settings.hide_fillers && is_filler(r) {
+                continue;
+            }
+            if !matches(&self.dan_filter, d.reform.as_deref()) {
+                continue;
+            }
+            if !q.is_empty()
+                && ![&r.map.artist, &r.map.title, &r.map.version, &r.map.creator]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&q))
+            {
+                continue;
+            }
+            let role = d.primary_role.as_deref().filter(|s| !s.is_empty());
+            let skill = top_skill(d);
+            let (role_ok, skill_ok) = (
+                matches(&self.role_filter, role),
+                matches(&self.skill_filter, skill.as_deref()),
+            );
+            // Each list counts the maps the other filters let through.
+            if skill_ok {
+                if let Some(x) = role {
+                    *roles.entry(x.to_string()).or_default() += 1;
+                }
+            }
+            if role_ok {
+                if let Some(x) = &skill {
+                    *skills.entry(x.clone()).or_default() += 1;
+                }
+            }
+            if role_ok && skill_ok {
+                v.push(i);
+            }
+        }
+        let sorted = |m: HashMap<String, usize>| {
+            let mut l: Vec<(String, usize)> = m.into_iter().collect();
+            l.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            l
+        };
+        self.role_counts = sorted(roles);
+        self.skill_counts = sorted(skills);
+        let r = &self.rated;
+        let sort = self.sort;
+        let text = |s: &str| (!s.is_empty()).then(|| SortVal::Text(s.to_lowercase()));
+        let key = |i: usize| -> (Option<SortVal>, f64) {
+            let (m, d) = (&r[i].map, r[i].result.as_ref().ok());
+            let dp = d.and_then(|d| d.dp);
+            let primary = match sort {
+                SortKey::Dan | SortKey::Dp => dp.map(SortVal::Num),
+                SortKey::Stars => d.and_then(batch::osu_stars).map(SortVal::Num),
+                SortKey::Msd => d.and_then(|d| d.overall_msd).map(SortVal::Num),
+                SortKey::Set(s) => d.and_then(|d| set_dp(d, s)).map(SortVal::Num),
+                SortKey::Role => d.and_then(|d| d.primary_role.as_deref()).and_then(text),
+                SortKey::Skill => d.and_then(top_skill).as_deref().and_then(text),
+                SortKey::Keys => Some(SortVal::Num(m.keys as f64)),
+                SortKey::Game => text(game_of(m)),
+                SortKey::Artist => text(&m.artist),
+                SortKey::Title => text(&m.title),
+                SortKey::Difficulty => text(&m.version),
+            };
+            (primary, dp.unwrap_or(-1.0)) // ties broken by DP
+        };
+        let mut keyed: Vec<(usize, (Option<SortVal>, f64))> =
+            v.into_iter().map(|i| (i, key(i))).collect();
+        let desc = self.sort_desc;
+        keyed.sort_by(|(_, a), (_, b)| {
+            use std::cmp::Ordering::*;
+            let primary = match (&a.0, &b.0) {
+                (None, None) => Equal,
+                (None, Some(_)) => return Greater, // empty cells last either way
+                (Some(_), None) => return Less,
+                (Some(x), Some(y)) => x.partial_cmp(y).unwrap_or(Equal),
+            };
+            let o = primary.then(a.1.total_cmp(&b.1));
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        });
+        self.view = keyed.into_iter().map(|(i, _)| i).collect();
+        self.view_dirty = false;
+    }
+
+    fn library_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(job) = &self.job {
+                if ui.button("⏹ Stop").clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                let (d, t) = job.progress;
+                let frac = if t > 0 { d as f32 / t as f32 } else { 0.0 };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(220.0)
+                        .text(if t > 0 {
+                            format!("{d} / {t}")
+                        } else {
+                            "scanning…".into()
+                        }),
+                );
+            } else if ui
+                .add_enabled(self.has_sources(), egui::Button::new("▶ Rate library"))
+                .clicked()
+            {
+                self.start(ui.ctx());
+            }
+            ui.label(&self.status);
+        });
+        if !self.has_sources() {
+            ui.add_space(20.0);
+            ui.label("No library folders set yet.");
+            if ui.button("Open Settings").clicked() {
+                self.tab = Tab::Settings;
+            }
+            return;
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Search");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("artist, title, difficulty, mapper")
+                        .desired_width(260.0),
+                )
+                .changed()
+            {
+                self.view_dirty = true;
+            }
+            let mut changed = filter_combo(
+                ui,
+                "dan_filter",
+                "All dans",
+                &mut self.dan_filter,
+                &self.summary,
+            );
+            changed |= filter_combo(
+                ui,
+                "role_filter",
+                "All roles",
+                &mut self.role_filter,
+                &self.role_counts,
+            );
+            changed |= filter_combo(
+                ui,
+                "skill_filter",
+                "All skills",
+                &mut self.skill_filter,
+                &self.skill_counts,
+            );
+            if changed {
+                self.view_dirty = true;
+            }
+            ui.label(format!("{} shown", self.view.len()));
+            let fillers = self
+                .rated
+                .iter()
+                .filter(|r| r.result.is_ok() && is_filler(r))
+                .count();
+            if ui
+                .checkbox(
+                    &mut self.settings.hide_fillers,
+                    format!("Hide fillers ({fillers})"),
+                )
+                .on_hover_text(
+                    "Difficulties with fewer than 20 notes, shorter than 5 seconds,
+or under 0.3 notes per second,
+e.g. the \"delete this\" entries map packs include",
+                )
+                .changed()
+            {
+                self.view_dirty = true;
+                let _ = self.settings.save();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.rated.is_empty(), egui::Button::new("Export CSV…"))
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("CSV", &["csv"])
+                        .set_file_name("dans.csv")
+                        .save_file()
+                    {
+                        self.status = match std::fs::write(&p, batch::to_csv(&self.rated)) {
+                            Ok(()) => format!("Saved {}", p.display()),
+                            Err(e) => format!("Could not save {}: {e}", p.display()),
+                        };
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if self.view_dirty {
+            self.rebuild_view();
+        }
+        self.table(ui);
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui) {
+        let has = |f: fn(&josu_core::dan::DanResult) -> &Option<String>| {
+            self.rated
+                .iter()
+                .any(|r| r.result.as_ref().is_ok_and(|d| f(d).is_some()))
+        };
+        let show_sig = has(|d| &d.signicial);
+        let show_shoe = has(|d| &d.shoegazer);
+        let show_ln = has(|d| &d.ln_course);
+        let mut clicked: Option<SortKey> = None;
+        let mut play_req: Option<PathBuf> = None;
+        let mut tb = TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(120.0).at_least(80.0)) // dan
+            .column(Column::initial(50.0)) // dp
+            .column(Column::initial(55.0)) // osu! stars
+            .column(Column::initial(55.0)) // msd
+            .column(Column::initial(130.0)); // celestial
+        for on in [show_sig, show_shoe, show_ln] {
+            if on {
+                tb = tb.column(Column::initial(110.0));
+            }
+        }
+        tb = tb
+            .column(Column::initial(70.0)) // role
+            .column(Column::initial(90.0)) // top MSD skillset
+            .column(Column::initial(40.0)) // keys
+            .column(Column::initial(60.0)) // game
+            .column(Column::initial(170.0).clip(true)) // artist
+            .column(Column::initial(240.0).clip(true)) // title
+            .column(Column::remainder().clip(true)); // difficulty
+        let arrow = |k: SortKey, name: &str, sort: SortKey, desc: bool| {
+            if k == sort {
+                format!("{name} {}", if desc { "▼" } else { "▲" })
+            } else {
+                name.to_string()
+            }
+        };
+        let (sort, desc) = (self.sort, self.sort_desc);
+        tb.header(22.0, |mut h| {
+            let mut sortable = |h: &mut egui_extras::TableRow, k: SortKey, name: &str| {
+                h.col(|ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(arrow(k, name, sort, desc)).strong())
+                            .selectable(false),
+                    );
+                    // The whole header cell is the click target, not just the text.
+                    let cell = ui.interact(
+                        ui.max_rect(),
+                        ui.id().with(("sort_header", name)),
+                        egui::Sense::click(),
+                    );
+                    if cell
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to sort, click again to reverse")
+                        .clicked()
+                    {
+                        clicked = Some(k);
+                    }
+                });
+            };
+            sortable(&mut h, SortKey::Dan, "Reform");
+            sortable(&mut h, SortKey::Dp, "DP");
+            sortable(&mut h, SortKey::Stars, "Stars");
+            sortable(&mut h, SortKey::Msd, "MSD");
+            sortable(&mut h, SortKey::Set("celestial"), "Celestial");
+            for (on, set, name) in [
+                (show_sig, "signicial", "Signicial"),
+                (show_shoe, "shoegazer", "Shoegazer"),
+                (show_ln, "ln_course", "LN Course"),
+            ] {
+                if on {
+                    sortable(&mut h, SortKey::Set(set), name);
+                }
+            }
+            sortable(&mut h, SortKey::Role, "Role");
+            sortable(&mut h, SortKey::Skill, "Skill");
+            sortable(&mut h, SortKey::Keys, "Keys");
+            sortable(&mut h, SortKey::Game, "Game");
+            sortable(&mut h, SortKey::Artist, "Artist");
+            sortable(&mut h, SortKey::Title, "Title");
+            sortable(&mut h, SortKey::Difficulty, "Difficulty");
+        })
+        .body(|body| {
+            body.rows(20.0, self.view.len(), |mut row| {
+                let r = &self.rated[self.view[row.index()]];
+                let Ok(d) = &r.result else { return };
+                let s = |o: &Option<String>| o.clone().unwrap_or_default();
+                let dan = match (&d.reform, &d.sublevel) {
+                    (Some(a), Some(b)) => format!("{a} {b}"),
+                    (Some(a), None) => a.clone(),
+                    _ => String::new(),
+                };
+                row.col(|ui| {
+                    ui.label(egui::RichText::new(dan).strong());
+                });
+                row.col(|ui| {
+                    ui.label(d.dp.map(|v| format!("{v:.2}")).unwrap_or_default());
+                });
+                row.col(|ui| {
+                    ui.label(
+                        batch::osu_stars(d)
+                            .map(|v| format!("{v:.2}★"))
+                            .unwrap_or_default(),
+                    );
+                });
+                row.col(|ui| {
+                    let msd =
+                        ui.label(d.overall_msd.map(|v| format!("{v:.2}")).unwrap_or_default());
+                    if let Some(t) = skills_tooltip(d) {
+                        msd.on_hover_text(t);
+                    }
+                });
+                row.col(|ui| {
+                    ui.label(s(&d.celestial));
+                });
+                for (on, v) in [
+                    (show_sig, &d.signicial),
+                    (show_shoe, &d.shoegazer),
+                    (show_ln, &d.ln_course),
+                ] {
+                    if on {
+                        row.col(|ui| {
+                            ui.label(s(v));
+                        });
+                    }
+                }
+                row.col(|ui| {
+                    ui.label(s(&d.primary_role));
+                });
+                row.col(|ui| {
+                    let skill = ui.label(top_skill(d).unwrap_or_default());
+                    if let Some(t) = skills_tooltip(d) {
+                        skill.on_hover_text(t);
+                    }
+                });
+                row.col(|ui| {
+                    ui.label(format!("{}K", r.map.keys));
+                });
+                row.col(|ui| {
+                    ui.label(game_of(&r.map));
+                });
+                // Some maps leave Artist/Title/Version blank in the file itself;
+                // show where they came from instead of an empty row.
+                let missing = |s: &str| egui::RichText::new(s).italics().weak();
+                row.col(|ui| {
+                    if r.map.artist.is_empty() {
+                        ui.label(missing("no artist"));
+                    } else {
+                        ui.label(&r.map.artist);
+                    }
+                });
+                row.col(|ui| {
+                    if r.map.title.is_empty() {
+                        ui.label(missing(&untitled_label(&r.map.path)))
+                            .on_hover_text("The .osu file has an empty Title");
+                    } else {
+                        ui.label(&r.map.title);
+                    }
+                });
+                row.col(|ui| {
+                    let text = if r.map.version.is_empty() {
+                        missing("no difficulty name")
+                    } else {
+                        egui::RichText::new(&r.map.version)
+                    };
+                    let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                    let path = r.map.path.clone();
+                    // For Etterna / Quaver charts, show the .sm / .qua itself rather than the converted .osu.
+                    let file = r.map.source.clone().unwrap_or_else(|| path.clone());
+                    if resp.double_clicked() {
+                        play_req = Some(path.clone());
+                    }
+                    resp.on_hover_text(format!("{}\nDouble-click to play", file.display()))
+                        .context_menu(|ui| {
+                            if ui.button("▶ Play").clicked() {
+                                play_req = Some(path.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Show file in Explorer").clicked() {
+                                let _ = std::process::Command::new("explorer")
+                                    .arg(format!("/select,{}", file.display()))
+                                    .spawn();
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy path").clicked() {
+                                ui.ctx().copy_text(file.display().to_string());
+                                ui.close_menu();
+                            }
+                        });
+                });
+            });
+        });
+        if let Some(k) = clicked {
+            if self.sort == k {
+                self.sort_desc = !self.sort_desc;
+            } else {
+                self.sort = k;
+                self.sort_desc = false;
+            }
+            self.view_dirty = true;
+        }
+        if let Some(p) = play_req {
+            self.start_play(&p);
+        }
+    }
+
+    fn play_options(&self) -> play::PlayOptions {
+        let mut keys = DEFAULT_KEYS;
+        for (c, name) in self.settings.play_keys.iter().enumerate() {
+            if let Some(k) = egui::Key::from_name(name) {
+                keys[c] = k;
+            }
+        }
+        play::PlayOptions {
+            keys,
+            scroll_ms: self.settings.scroll_ms,
+            offset_ms: self.settings.offset_ms,
+            auto_offset: self.settings.auto_offset,
+            volume: self.settings.volume,
+            sv: self.settings.sv,
+            rules: self.rules(),
+        }
+    }
+
+    /// The selected ruleset; None = osu! at each map's own OD.
+    fn rules(&self) -> Option<play::Rules> {
+        if self.settings.rules == "etterna" {
+            Some(play::Rules::Etterna {
+                judge: self.settings.judge.clamp(4, 9),
+            })
+        } else if self.settings.map_od {
+            None
+        } else {
+            Some(play::Rules::Osu {
+                od: self.settings.od.clamp(0.0, 10.0),
+            })
+        }
+    }
+
+    /// The audio of a map inside a lazer `files` folder, from `client.realm`.
+    fn lazer_audio(&mut self, chart: &chart::Chart) -> Option<PathBuf> {
+        let dir = self
+            .settings
+            .lazer
+            .iter()
+            .find(|d| chart.path.starts_with(d))?
+            .clone();
+        if !self.lazer_files.iter().any(|(d, _)| *d == dir) {
+            // The folder may be the `osu` data folder or its `files` folder.
+            let files_dir = if dir.join("files").is_dir() {
+                dir.join("files")
+            } else {
+                dir.clone()
+            };
+            let files = realm::LazerFiles::load(&files_dir);
+            if let Err(e) = &files {
+                eprintln!("josu: can't read lazer's database: {e}");
+            }
+            self.lazer_files.push((dir.clone(), files));
+        }
+        let (_, files) = self.lazer_files.iter().find(|(d, _)| *d == dir)?;
+        files
+            .as_ref()
+            .ok()?
+            .sibling(&chart.path, &chart.audio_filename)
+    }
+
+    fn start_play(&mut self, path: &Path) {
+        let chart = match chart::Chart::load(path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("Can't play this map: {e}");
+                return;
+            }
+        };
+        // lazer keeps audio under a hash: look it up in lazer's database, or
+        // borrow it from a stable copy of the song.
+        let audio = chart
+            .audio_path()
+            .or_else(|| self.lazer_audio(&chart))
+            .or_else(|| {
+                self.rated
+                    .iter()
+                    .filter(|r| {
+                        r.map.path != chart.path
+                            && r.map.artist == chart.artist
+                            && r.map.title == chart.title
+                    })
+                    .find_map(|r| chart::audio_of(&r.map.path))
+            });
+        let background = (!chart.background.is_empty())
+            .then(|| {
+                let p = chart.path.parent()?.join(&chart.background);
+                if p.is_file() {
+                    return Some(p);
+                }
+                let dir = self
+                    .settings
+                    .lazer
+                    .iter()
+                    .find(|d| chart.path.starts_with(d))?;
+                let (_, files) = self.lazer_files.iter().find(|(d, _)| d == dir)?;
+                files.as_ref().ok()?.sibling(&chart.path, &chart.background)
+            })
+            .flatten();
+        let stars = self
+            .rated
+            .iter()
+            .find(|r| r.map.path == chart.path)
+            .and_then(|r| r.result.as_ref().ok())
+            .and_then(batch::osu_stars)
+            .unwrap_or(0.0);
+        self.live_map = Some(live::MapState {
+            path: chart.path.clone(),
+            background,
+            audio: audio.clone(),
+            artist: chart.artist.clone(),
+            title: chart.title.clone(),
+            version: chart.version.clone(),
+            creator: chart.creator.clone(),
+            beatmap_id: chart.beatmap_id,
+            set_id: chart.set_id,
+            keys: chart.keys as u32,
+            od: chart.od,
+            hp: chart.hp,
+            stars,
+            bpm: chart.bpm,
+            first_ms: chart.notes.first().map_or(0.0, |n| n.start),
+            last_ms: chart.last_time(),
+            notes: chart.notes.len() as u32,
+            holds: chart.notes.iter().filter(|n| n.end.is_some()).count() as u32,
+        });
+        self.live_beatmap = rosu_pp::Beatmap::from_path(&chart.path).ok();
+        self.live_attrs = self
+            .live_beatmap
+            .as_ref()
+            .map(|m| rosu_pp::Difficulty::new().calculate(m));
+        self.live_pp = ([0; 6], 0.0);
+        if let (Some(m), Some(a)) = (self.live_map.as_mut(), &self.live_attrs) {
+            if m.stars == 0.0 {
+                m.stars = a.stars();
+            }
+        }
+        self.play = Some(play::Play::new(chart, audio, self.play_options()));
+    }
+
+    /// Send the current screen to the live data API (about 20 times a second).
+    fn push_live(&mut self) {
+        if self.live_sent.elapsed() < std::time::Duration::from_millis(50) {
+            return;
+        }
+        self.live_sent = std::time::Instant::now();
+        let (screen, play) = match &self.play {
+            Some(p) => {
+                let mut st = p.live();
+                if let Some(attrs) = &self.live_attrs {
+                    let c = st.counts;
+                    let pp = |c: [u32; 6]| {
+                        rosu_pp::Performance::new(attrs.clone())
+                            .lazer(false)
+                            .n_geki(c[0])
+                            .n300(c[1])
+                            .n_katu(c[2])
+                            .n100(c[3])
+                            .n50(c[4])
+                            .misses(c[5])
+                            .calculate()
+                            .pp()
+                    };
+                    let judged: u32 = c.iter().sum();
+                    let total = self.live_map.as_ref().map_or(judged, |m| m.notes);
+                    // pp so far: the part of the map played so far, as if it ended there.
+                    if self.live_pp.0 != c {
+                        let now = match &self.live_beatmap {
+                            Some(m) if judged > 0 => rosu_pp::Performance::new(m)
+                                .lazer(false)
+                                .passed_objects(judged)
+                                .n_geki(c[0])
+                                .n300(c[1])
+                                .n_katu(c[2])
+                                .n100(c[3])
+                                .n50(c[4])
+                                .misses(c[5])
+                                .calculate()
+                                .pp(),
+                            _ => 0.0,
+                        };
+                        self.live_pp = (c, now);
+                    }
+                    st.pp = self.live_pp.1;
+                    // If the rest is all MAX and the misses had been 300s.
+                    let mut fc = c;
+                    fc[1] += fc[5];
+                    fc[5] = 0;
+                    fc[0] += total.saturating_sub(judged);
+                    st.pp_fc = pp(fc);
+                }
+                let screen = if p.results.is_some() {
+                    live::Screen::Results
+                } else {
+                    live::Screen::Playing
+                };
+                (screen, Some(st))
+            }
+            None => (live::Screen::Library, None),
+        };
+        self.live.update(&live::Snapshot {
+            screen,
+            player: "josu".into(),
+            map: self.live_map.clone(),
+            play,
+        });
+    }
+
+    fn start_demo(&mut self) {
+        self.live_map = None;
+        self.live_attrs = None;
+        self.live_beatmap = None;
+        let mut p = play::Play::new(play::demo_chart(), None, self.play_options());
+        p.audio_note = Some("Skin test: no music".into());
+        self.play = Some(p);
+    }
+
+    fn select_skin(&mut self, name: &str) {
+        self.skin = load_skin(name);
+        self.skin.name = name.to_string();
+        self.settings.skin = name.to_string();
+        let _ = self.settings.save();
+    }
+
+    fn skin_ui(&mut self, ui: &mut egui::Ui) {
+        // Key binding capture: the next key pressed goes to the chosen column.
+        if let Some(c) = self.binding {
+            let key = ui.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => Some(*key),
+                    _ => None,
+                })
+            });
+            if let Some(k) = key {
+                if k != egui::Key::Escape {
+                    self.settings.play_keys[c] = k.name().to_string();
+                    let _ = self.settings.save();
+                }
+                self.binding = None;
+            }
+        }
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(250.0);
+                ui.strong("Preview");
+                play::preview(ui, &self.skin, &self.textures, egui::vec2(250.0, 420.0));
+                ui.add_space(6.0);
+                if ui.button("▶ Try it (30 s test chart)").clicked() {
+                    self.start_demo();
+                }
+            });
+            ui.add_space(16.0);
+            ui.vertical(|ui| egui::ScrollArea::vertical().show(ui, |ui| {
+                if !self.skin_msg.is_empty() {
+                    ui.label(egui::RichText::new(&self.skin_msg).color(ui.visuals().warn_fg_color));
+                    ui.add_space(6.0);
+                }
+                ui.heading("Skin");
+                ui.horizontal(|ui| {
+                    let mut pick = None;
+                    egui::ComboBox::from_id_salt("skin_pick").selected_text(&self.skin.name).width(200.0).show_ui(ui, |ui| {
+                        for n in skin::Skin::list() {
+                            if ui.selectable_label(n == self.skin.name, &n).clicked() {
+                                pick = Some(n);
+                            }
+                        }
+                    });
+                    if let Some(n) = pick {
+                        self.select_skin(&n);
+                        self.skin_msg.clear();
+                    }
+                    if ui.button("📂 Import osu! skin…").on_hover_text("Pick an osu! skin folder (one with skin.ini). Its 4K settings and images are copied into a new josu skin.").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_title("osu! skin folder").pick_folder() {
+                            match skin::import_osu(&dir) {
+                                Ok((s, notes)) => {
+                                    let name = s.name.clone();
+                                    self.select_skin(&name);
+                                    self.skin_msg = if notes.is_empty() { format!("Imported \"{name}\".") } else { format!("Imported \"{name}\" ({}).", notes.join("; ")) };
+                                }
+                                Err(e) => self.skin_msg = format!("Import failed: {e}"),
+                            }
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let before = self.skin.clone();
+                let s = &mut self.skin;
+                egui::Grid::new("skin_sizes").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Column width");
+                    ui.horizontal(|ui| {
+                        for w in s.column_width.iter_mut() {
+                            ui.add(egui::DragValue::new(w).range(10.0..=200.0).speed(0.5));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Column spacing");
+                    ui.add(egui::DragValue::new(&mut s.column_spacing).range(0.0..=60.0).speed(0.5));
+                    ui.end_row();
+                    ui.label("Hit position");
+                    ui.add(egui::Slider::new(&mut s.hit_position, 240.0..=480.0).text("of 480"));
+                    ui.end_row();
+                    ui.label("Note height");
+                    ui.add(egui::Slider::new(&mut s.note_height, 2.0..=60.0)).on_hover_text("For notes drawn without an image");
+                    ui.end_row();
+                    ui.label("Background dim");
+                    ui.add(egui::Slider::new(&mut s.background_dim, 0..=255));
+                    ui.end_row();
+                    ui.label("Note image height");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut s.note_height_width).range(0.0..=200.0).speed(0.5));
+                        ui.weak(if s.note_height_width > 0.0 { "scaled as if the column were this wide" } else { "0 = scale to the narrowest column" });
+                    })
+                    .response
+                    .on_hover_text("osu!'s WidthForNoteHeightScale: note images are stretched to the column width, and their height is scaled as if the column were this wide");
+                    ui.end_row();
+                    ui.label("Keys under notes");
+                    ui.checkbox(&mut s.keys_under_notes, "Draw notes over the key images");
+                    ui.end_row();
+                    ui.label("Judgement line");
+                    ui.color_edit_button_srgba_unmultiplied(&mut s.judgement_line_color);
+                    ui.end_row();
+                    for (label, colors) in [
+                        ("Notes", &mut s.note_color),
+                        ("Long note bodies", &mut s.ln_body_color),
+                        ("Columns", &mut s.column_color),
+                        ("Keys", &mut s.key_color),
+                        ("Keys pressed", &mut s.key_down_color),
+                        ("Key lighting", &mut s.light_color),
+                    ] {
+                        ui.label(label);
+                        ui.horizontal(|ui| {
+                            for col in colors.iter_mut() {
+                                ui.color_edit_button_srgba_unmultiplied(col);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                let n_images = {
+                    let im = &s.images;
+                    im.note.iter().chain(&im.head).chain(&im.body).chain(&im.tail).chain(&im.key).chain(&im.key_down).flatten().count()
+                };
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if n_images > 0 {
+                        ui.label(format!("{n_images} images in use (they replace the note/key colours)"));
+                        if ui.small_button("Use colours instead").clicked() {
+                            s.images = skin::Images::default();
+                        }
+                    } else {
+                        ui.weak("No images: notes and keys are drawn with the colours above.");
+                    }
+                });
+                if ui.small_button("Reset sizes and colours to josu's").clicked() {
+                    *s = skin::Skin { name: s.name.clone(), images: s.images.clone(), ..skin::Skin::default() };
+                }
+                if *s != before {
+                    if let Err(e) = s.save() {
+                        self.skin_msg = format!("Could not save skin: {e}");
+                    }
+                }
+
+                ui.add_space(16.0);
+                ui.heading("Gameplay");
+                ui.weak("These stay the same whichever skin you use.");
+                ui.add_space(4.0);
+                let before = self.settings.clone();
+                let mut bind = None;
+                egui::Grid::new("gameplay").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Keys");
+                    ui.horizontal(|ui| {
+                        for c in 0..4 {
+                            let label = if self.binding == Some(c) { "press a key…".to_string() } else { self.settings.play_keys[c].clone() };
+                            if ui.add(egui::Button::new(label).min_size(egui::vec2(56.0, 0.0))).on_hover_text("Click, then press the key for this column (Esc cancels)").clicked() {
+                                bind = Some(c);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Scroll speed");
+                    ui.add(egui::Slider::new(&mut self.settings.scroll_ms, 150.0..=2000.0).suffix(" ms").logarithmic(true))
+                        .on_hover_text("How long a note is on screen before the hit line. Lower = faster. F3 / F4 change it while playing.");
+                    ui.end_row();
+                    ui.label("Audio offset");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut self.settings.offset_ms, -300.0..=300.0).suffix(" ms"))
+                            .on_hover_text("Positive if you hit late on every map: presses are judged this much earlier (notes stay on the music)");
+                        ui.checkbox(&mut self.settings.auto_offset, "Adjust after each play")
+                            .on_hover_text("After a play with 100+ hits, move the offset halfway toward your median hit error");
+                    });
+                    ui.end_row();
+                    ui.label("Volume");
+                    ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0));
+                    ui.end_row();
+                    ui.label("Judging");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.settings.rules, "osu".to_string(), "osu!mania (OD)");
+                            ui.selectable_value(&mut self.settings.rules, "etterna".to_string(), "Etterna (judge)");
+                        });
+                        if self.settings.rules == "etterna" {
+                            ui.horizontal(|ui| {
+                                for j in 4u8..=9 {
+                                    let label = if j == 9 { "Justice".to_string() } else { format!("J{j}") };
+                                    ui.selectable_value(&mut self.settings.judge, j, label).on_hover_text(format!(
+                                        "Marvelous ±{:.1} ms, Perfect ±{:.1}, Great ±{:.1}, Good ±{:.1}, Bad ±180",
+                                        22.5 * play::Rules::judge_scale(j),
+                                        45.0 * play::Rules::judge_scale(j),
+                                        90.0 * play::Rules::judge_scale(j),
+                                        135.0 * play::Rules::judge_scale(j),
+                                    ));
+                                }
+                            });
+                            ui.weak("Wife3 accuracy, Etterna grades (AA, AAA…). Good, Bad and Miss break combo.");
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.settings.map_od, "Each map's own OD");
+                                ui.add_enabled(
+                                    !self.settings.map_od,
+                                    egui::Slider::new(&mut self.settings.od, 0.0..=10.0).step_by(0.1).text("OD"),
+                                );
+                            });
+                            let od = if self.settings.map_od { 8.0 } else { self.settings.od };
+                            ui.weak(format!(
+                                "{}MAX ±16 ms, 300 ±{:.0}, 200 ±{:.0}, 100 ±{:.0}, 50 ±{:.0}",
+                                if self.settings.map_od { "At OD 8: " } else { "" },
+                                64.0 - 3.0 * od,
+                                97.0 - 3.0 * od,
+                                127.0 - 3.0 * od,
+                                151.0 - 3.0 * od
+                            ));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Scroll changes");
+                    ui.checkbox(&mut self.settings.sv, "Follow the map's SV and BPM changes")
+                        .on_hover_text("Off = every note moves at the same speed (like osu!'s constant speed mod)");
+                    ui.end_row();
+                });
+                if let Some(c) = bind {
+                    self.binding = Some(c);
+                }
+                if self.settings.play_keys != before.play_keys
+                    || self.settings.scroll_ms != before.scroll_ms
+                    || self.settings.offset_ms != before.offset_ms
+                    || self.settings.auto_offset != before.auto_offset
+                    || self.settings.volume != before.volume
+                    || self.settings.sv != before.sv
+                    || self.settings.rules != before.rules
+                    || self.settings.map_od != before.map_od
+                    || self.settings.od != before.od
+                    || self.settings.judge != before.judge
+                {
+                    let _ = self.settings.save();
+                }
+                ui.add_space(8.0);
+                ui.weak("Play a map: double-click its difficulty in the Library (or right-click → Play). 4K only for now.");
+                ui.weak(format!("Skins live in {}", skin::skins_dir().display()));
+            }));
+        });
+    }
+
+    fn folder_list(ui: &mut egui::Ui, id: &str, list: &mut Vec<PathBuf>, kind: SourceKind) {
+        let mut remove = None;
+        egui::Grid::new(id)
+            .num_columns(3)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for (i, p) in list.iter().enumerate() {
+                    let ok = p.is_dir();
+                    ui.label(if ok { "✔" } else { "⚠" }).on_hover_text(if ok {
+                        "Folder found"
+                    } else {
+                        "Folder not found"
+                    });
+                    ui.label(p.display().to_string());
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some(i) = remove {
+            list.remove(i);
+        }
+        if list.is_empty() {
+            ui.weak("None");
+        }
+        let what = match kind {
+            SourceKind::Lazer => "Add lazer folder…",
+            SourceKind::Stable => "Add Songs folder…",
+            SourceKind::Etterna => "Add Etterna Songs folder…",
+            SourceKind::Quaver => "Add Quaver Songs folder…",
+        };
+        if ui.button(what).clicked() {
+            if let Some(p) = rfd::FileDialog::new().set_title(what).pick_folder() {
+                let p = match kind {
+                    SourceKind::Lazer => normalize_lazer(p),
+                    // Etterna's own folder holds `Songs` just like osu!'s.
+                    SourceKind::Stable | SourceKind::Etterna | SourceKind::Quaver => {
+                        normalize_stable(p)
+                    }
+                };
+                if !list.contains(&p) {
+                    list.push(p);
+                }
+            }
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if !self.settings_msg.is_empty() {
+                ui.label(egui::RichText::new(&self.settings_msg).color(ui.visuals().warn_fg_color));
+                ui.add_space(8.0);
+            }
+            ui.heading("Library folders");
+            ui.add_space(4.0);
+            ui.strong("osu! stable — Songs folder");
+            ui.weak("e.g. …\\AppData\\Local\\osu!\\Songs (picking the osu! folder also works)");
+            Self::folder_list(ui, "stable", &mut self.settings.stable, SourceKind::Stable);
+            ui.add_space(10.0);
+            ui.strong("osu! lazer — files folder");
+            ui.weak("e.g. …\\AppData\\Roaming\\osu\\files (picking the osu folder also works)");
+            Self::folder_list(ui, "lazer", &mut self.settings.lazer, SourceKind::Lazer);
+            ui.add_space(10.0);
+            ui.strong("Etterna / StepMania — Songs folder");
+            ui.weak(r"e.g. C:\Games\Etterna\Songs. 4K (dance-single) charts are rated and playable like osu! maps.");
+            Self::folder_list(ui, "etterna", &mut self.settings.etterna, SourceKind::Etterna);
+            ui.add_space(10.0);
+            ui.strong("Quaver — Songs folder");
+            ui.weak(r"e.g. …\steamapps\common\Quaver\Songs. Charts keep their scroll speed changes.");
+            Self::folder_list(ui, "quaver", &mut self.settings.quaver, SourceKind::Quaver);
+            ui.add_space(10.0);
+            if ui
+                .button("🔍 Detect automatically")
+                .on_hover_text("Look for osu! stable, lazer, Etterna and Quaver on every drive")
+                .clicked()
+            {
+                let found = Settings::detect();
+                let mut added = 0;
+                for p in found.stable {
+                    if !self.settings.stable.contains(&p) {
+                        self.settings.stable.push(p);
+                        added += 1;
+                    }
+                }
+                for p in found.lazer {
+                    if !self.settings.lazer.contains(&p) {
+                        self.settings.lazer.push(p);
+                        added += 1;
+                    }
+                }
+                for p in found.etterna {
+                    if !self.settings.etterna.contains(&p) {
+                        self.settings.etterna.push(p);
+                        added += 1;
+                    }
+                }
+                for p in found.quaver {
+                    if !self.settings.quaver.contains(&p) {
+                        self.settings.quaver.push(p);
+                        added += 1;
+                    }
+                }
+                self.settings_msg = if added == 0 {
+                    "Nothing new found.".into()
+                } else {
+                    format!("Added {added} folder(s).")
+                };
+            }
+
+            ui.add_space(16.0);
+            ui.heading("Rating");
+            ui.add_space(4.0);
+            egui::Grid::new("opts")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Key count");
+                    egui::ComboBox::from_id_salt("keys")
+                        .selected_text(match self.settings.keys {
+                            0 => "All".to_string(),
+                            k => format!("{k}K"),
+                        })
+                        .show_ui(ui, |ui| {
+                            for (k, l) in [(4u8, "4K"), (7, "7K"), (0, "All")] {
+                                ui.selectable_value(&mut self.settings.keys, k, l);
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Dan sets");
+                    ui.checkbox(
+                        &mut self.settings.all_sets,
+                        "Signicial, Shoegazer and LN Course on every 4K map",
+                    );
+                    ui.end_row();
+                    ui.label("Parallel jobs");
+                    ui.add(egui::Slider::new(&mut self.settings.jobs, 1..=64));
+                    ui.end_row();
+                    ui.label("On launch");
+                    ui.checkbox(
+                        &mut self.settings.rate_on_start,
+                        "Refresh ratings when josu opens (only new maps are analyzed)",
+                    );
+                    ui.end_row();
+                    ui.label("Overlays");
+                    match self.live.status() {
+                        Ok(ports) if ports.contains(&live::PORT) => ui.label(
+                            "tosu-compatible live data at http://127.0.0.1:24050 (ws /ws, /websocket/v2; /json, /json/v2)",
+                        ),
+                        Ok(ports) => ui.label(format!(
+                            "tosu-compatible live data at http://127.0.0.1:{}. Port 24050 is taken (tosu is probably running); josu takes it over when tosu closes.",
+                            ports[0]
+                        )),
+                        Err(e) => ui.label(format!("Live data for overlays is off: {e}")),
+                    };
+                    ui.end_row();
+                });
+
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if ui.button("💾 Save").clicked() {
+                    self.settings_msg = match self.settings.save() {
+                        Ok(()) => "Saved.".into(),
+                        Err(e) => format!("Could not save settings: {e}"),
+                    };
+                }
+                if ui
+                    .add_enabled(self.job.is_none(), egui::Button::new("💾 Save & rate"))
+                    .clicked()
+                {
+                    match self.settings.save() {
+                        Ok(()) => {
+                            self.settings_msg.clear();
+                            self.tab = Tab::Library;
+                            self.start(ui.ctx());
+                        }
+                        Err(e) => self.settings_msg = format!("Could not save settings: {e}"),
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.weak(format!(
+                "Settings and caches live in {}",
+                data_dir().display()
+            ));
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        self.push_live();
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.textures.sync(ctx, &self.skin);
+        if self.play.is_some() {
+            let mut outcome = play::Outcome::Playing;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(egui::Color32::from_rgb(8, 8, 12)))
+                .show(ctx, |ui| {
+                    if let Some(p) = self.play.as_mut() {
+                        outcome = p.ui(ui, &self.skin, &self.textures);
+                        // Save an automatic offset change as soon as the results show.
+                        if let Some((_, new)) = p.results.as_ref().and_then(|r| r.new_offset) {
+                            if self.settings.offset_ms != new {
+                                self.settings.offset_ms = new;
+                                let _ = self.settings.save();
+                            }
+                        }
+                    }
+                });
+            match outcome {
+                play::Outcome::Playing => {}
+                play::Outcome::Exit | play::Outcome::Retry => {
+                    let p = self.play.take().unwrap();
+                    if p.scroll_ms() != self.settings.scroll_ms {
+                        self.settings.scroll_ms = p.scroll_ms();
+                        let _ = self.settings.save();
+                    }
+                    if matches!(outcome, play::Outcome::Retry) {
+                        if p.chart.path.as_os_str().is_empty() {
+                            self.start_demo();
+                        } else {
+                            self.start_play(&p.chart.path);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("josu");
+                ui.add_space(12.0);
+                ui.selectable_value(&mut self.tab, Tab::Library, "Library");
+                ui.selectable_value(&mut self.tab, Tab::Skin, "Skin & play");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+            });
+            ui.add_space(4.0);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Library => self.library_ui(ui),
+            Tab::Skin => self.skin_ui(ui),
+            Tab::Settings => self.settings_ui(ui),
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("josu")
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([700.0, 400.0]),
+        // vsync adds a refresh or more between a frame and the screen, which
+        // shows up as late hits in the player.
+        vsync: false,
+        ..Default::default()
+    };
+    eframe::run_native("josu", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
