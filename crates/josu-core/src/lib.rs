@@ -7,5 +7,6 @@ pub mod ffi;
 pub mod library;
 pub mod osu;
 pub mod qua;
+pub mod rate;
 pub mod sm;
 pub mod stars;

@@ -32,6 +32,9 @@ pub struct Chart {
     pub background: String,
     /// (min, max, main) BPM; main is the one covering the most time.
     pub bpm: (f64, f64, f64),
+    /// Etterna-only objects (mines, fakes, lifts) from `[JosuSpecial]`.
+    /// Used only with "Allow special" on.
+    pub specials: Vec<josu_core::sm::Special>,
 }
 
 /// From `time` on, notes move at `mult` times the base speed; `pos` is the
@@ -125,10 +128,17 @@ fn scroll_curve(points: &mut [(f64, f64, bool)], end: f64) -> Vec<Seg> {
 }
 
 impl Chart {
-    pub fn load(path: &Path) -> Result<Chart, String> {
+    /// The chart sped up to `rate` (1.2 = 20 % faster): every time divided by
+    /// the rate, so it plays at that speed in real milliseconds.
+    pub fn load_rate(path: &Path, rate: f64) -> Result<Chart, String> {
         let bytes =
             std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let text = String::from_utf8_lossy(&bytes);
+        let text = if (rate - 1.0).abs() > 1e-9 {
+            std::borrow::Cow::Owned(josu_core::rate::scale_osu(&text, rate))
+        } else {
+            text
+        };
         let text = text.trim_start_matches('\u{feff}');
         let mut section = "";
         let (mut keys, mut od, mut mode) = (0usize, 5.0f64, 0u32);
@@ -139,6 +149,7 @@ impl Chart {
         let mut etterna = false;
         // Exact scroll speeds from a converted Quaver chart: (time, multiplier).
         let mut josu_scroll: Vec<(f64, f64)> = Vec::new();
+        let mut specials: Vec<josu_core::sm::Special> = Vec::new();
         let (mut creator, mut hp, mut beatmap_id, mut set_id, mut background) =
             (String::new(), 5.0f64, 0i64, -1i64, String::new());
         for raw in text.lines() {
@@ -155,6 +166,7 @@ impl Chart {
                     "[TimingPoints]" => "timing",
                     "[Events]" => "events",
                     "[JosuScroll]" => "josuscroll",
+                    "[JosuSpecial]" => "josuspecial",
                     _ => "",
                 };
                 continue;
@@ -169,6 +181,30 @@ impl Chart {
                     if t.is_finite() && len.is_finite() {
                         let red = p.get(6).map_or(len > 0.0, |u| *u == "1");
                         timing.push((t, len, red));
+                    }
+                }
+                continue;
+            }
+            if section == "josuspecial" {
+                // kind,column,time[,end]
+                use josu_core::sm::{Special, SpecialKind};
+                let p: Vec<&str> = line.split(',').map(str::trim).collect();
+                let kind = match p[0] {
+                    "mine" => Some(SpecialKind::Mine),
+                    "fake" => Some(SpecialKind::Fake),
+                    "lift" => Some(SpecialKind::Lift),
+                    "roll" => Some(SpecialKind::Roll),
+                    _ => None,
+                };
+                let num = |i: usize| p.get(i).and_then(|v| v.parse::<f64>().ok());
+                if let (Some(kind), Some(col), Some(time)) = (kind, num(1), num(2)) {
+                    if col >= 0.0 && time.is_finite() {
+                        specials.push(Special {
+                            kind,
+                            col: col as usize,
+                            time,
+                            end: num(3).filter(|e| *e > time),
+                        });
                     }
                 }
                 continue;
@@ -262,6 +298,7 @@ impl Chart {
         // Etterna is played at a constant speed (CMod), so its BPM changes
         // don't change scroll speed here either.
         let bpm = bpm_range(&timing, end);
+
         let scroll = if !josu_scroll.is_empty() {
             josu_scroll.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut segs: Vec<Seg> = Vec::new();
@@ -283,6 +320,7 @@ impl Chart {
             set_id,
             background,
             bpm,
+            specials,
             path: path.to_path_buf(),
             keys,
             od,
@@ -366,6 +404,7 @@ mod tests {
             set_id: -1,
             background: String::new(),
             bpm: (0.0, 0.0, 0.0),
+            specials: vec![],
         }
     }
 

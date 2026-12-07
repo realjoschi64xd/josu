@@ -34,6 +34,32 @@ pub struct SmChart {
     pub notes: Vec<(usize, f64, Option<f64>)>,
     /// BPM changes as (ms, bpm), for the .osu timing points.
     pub bpm_times: Vec<(f64, f64)>,
+    /// Etterna-only objects, which don't count toward difficulty.
+    pub specials: Vec<Special>,
+}
+
+/// Kinds of [`Special`] objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialKind {
+    /// Don't press: hitting it costs points.
+    Mine,
+    /// Shown but never judged (`F`, or a note inside a fake / warp section).
+    Fake,
+    /// Judged on release instead of press. It is also a normal tap in the
+    /// converted notes, so ratings treat it as one.
+    Lift,
+    /// A roll: a long note you keep tapping instead of holding. It is also a
+    /// normal long note in the converted notes, so ratings treat it as one.
+    Roll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Special {
+    pub kind: SpecialKind,
+    pub col: usize,
+    pub time: f64,
+    /// End of a fake hold.
+    pub end: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,9 +219,20 @@ impl Timing {
     }
 }
 
-fn parse_notes(data: &str, keys: usize, timing: &Timing) -> Vec<(usize, f64, Option<f64>)> {
+type Notes = Vec<(usize, f64, Option<f64>)>;
+
+fn parse_notes(data: &str, keys: usize, timing: &Timing) -> (Notes, Vec<Special>) {
     let mut notes = Vec::new();
-    let mut open: Vec<Option<f64>> = vec![None; keys];
+    let mut specials = Vec::new();
+    let special = |kind, col, time, end| Special {
+        kind,
+        col,
+        time,
+        end,
+    };
+    // Open holds: (start, inside a fake section).
+    let mut open: Vec<Option<(f64, bool)>> = vec![None; keys];
+    let mut roll = vec![false; keys];
     for (m, measure) in data.split(',').enumerate() {
         let rows: Vec<&str> = measure
             .lines()
@@ -209,13 +246,30 @@ fn parse_notes(data: &str, keys: usize, timing: &Timing) -> Vec<(usize, f64, Opt
             let t = timing.ms(beat);
             for (c, ch) in row.chars().take(keys).enumerate() {
                 match ch {
-                    '1' | 'L' if !skip => notes.push((c, t, None)),
-                    '2' | '4' if !skip => open[c] = Some(t),
-                    '3' => {
-                        if let Some(s) = open[c].take() {
-                            notes.push((c, s, (t > s).then_some(t)));
+                    '1' | 'L' if !skip => {
+                        notes.push((c, t, None));
+                        if ch == 'L' {
+                            specials.push(special(SpecialKind::Lift, c, t, None));
                         }
                     }
+                    '1' | 'L' | 'F' => specials.push(special(SpecialKind::Fake, c, t, None)),
+                    'M' if !skip => specials.push(special(SpecialKind::Mine, c, t, None)),
+                    '2' | '4' => {
+                        open[c] = Some((t, skip));
+                        roll[c] = ch == '4';
+                    }
+                    '3' => match open[c].take() {
+                        Some((s, false)) => {
+                            notes.push((c, s, (t > s).then_some(t)));
+                            if roll[c] && t > s {
+                                specials.push(special(SpecialKind::Roll, c, s, Some(t)));
+                            }
+                        }
+                        Some((s, true)) => {
+                            specials.push(special(SpecialKind::Fake, c, s, (t > s).then_some(t)))
+                        }
+                        None => {}
+                    },
                     _ => {}
                 }
             }
@@ -223,12 +277,15 @@ fn parse_notes(data: &str, keys: usize, timing: &Timing) -> Vec<(usize, f64, Opt
     }
     // Holds without a tail count as taps.
     for (c, s) in open.into_iter().enumerate() {
-        if let Some(s) = s {
-            notes.push((c, s, None));
+        match s {
+            Some((s, false)) => notes.push((c, s, None)),
+            Some((s, true)) => specials.push(special(SpecialKind::Fake, c, s, None)),
+            None => {}
         }
     }
     notes.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-    notes
+    specials.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.col.cmp(&b.col)));
+    (notes, specials)
 }
 
 fn chart(
@@ -245,7 +302,7 @@ fn chart(
     if timing.bpms.is_empty() {
         timing.bpms.push((0.0, 120.0));
     }
-    let notes = parse_notes(data, keys, &timing);
+    let (notes, specials) = parse_notes(data, keys, &timing);
     if notes.is_empty() {
         return None;
     }
@@ -264,6 +321,7 @@ fn chart(
         credit: credit.trim().to_string(),
         notes,
         bpm_times,
+        specials,
     })
 }
 
@@ -358,6 +416,54 @@ pub fn version_name(c: &SmChart) -> String {
     v
 }
 
+/// Who made a chart: its credit, the simfile's credit, a description that
+/// isn't a placeholder (a difficulty name or a number), or the
+/// `Song (Mapper)` folder name Etterna packs use. Empty when none of these.
+pub fn mapper(sf: &Simfile, c: &SmChart, sm_path: &Path) -> String {
+    let placeholder = |s: &str| {
+        let l = s.trim().to_lowercase();
+        l.is_empty()
+            || l.parse::<f64>().is_ok()
+            || l == c.difficulty.to_lowercase()
+            || [
+                "beginner",
+                "easy",
+                "medium",
+                "normal",
+                "hard",
+                "challenge",
+                "expert",
+                "edit",
+                "insane",
+                "novice",
+                "basic",
+                "difficult",
+            ]
+            .contains(&l.as_str())
+    };
+    for s in [&c.credit, &sf.credit, &c.description] {
+        if !placeholder(s) {
+            return s.trim().to_string();
+        }
+    }
+    // "ANiMA (DourGent)" -> DourGent, unless the parentheses are part of the
+    // title, e.g. "Danish DYNAMITE (Däne's OP)".
+    let folder = sm_path
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if let (Some(open), true) = (folder.rfind('('), folder.ends_with(')')) {
+        let name = folder[open + 1..folder.len() - 1].trim();
+        let in_title = sf.title.to_lowercase().contains(&name.to_lowercase())
+            || sf.subtitle.to_lowercase().contains(&name.to_lowercase());
+        if !name.is_empty() && !in_title && !placeholder(name) {
+            return name.to_string();
+        }
+    }
+    String::new()
+}
+
 /// osu!mania text for one chart. `music` is written as an absolute path so the
 /// file can live anywhere.
 pub fn to_osu(sf: &Simfile, c: &SmChart, sm_path: &Path) -> String {
@@ -372,13 +478,8 @@ pub fn to_osu(sf: &Simfile, c: &SmChart, sm_path: &Path) -> String {
         .parent()
         .map(|d| d.join(&sf.music))
         .unwrap_or_default();
-    let creator = if !c.credit.is_empty() {
-        &c.credit
-    } else if !sf.credit.is_empty() {
-        &sf.credit
-    } else {
-        &c.description
-    };
+    let creator = mapper(sf, c, sm_path);
+    let creator = &creator;
     let mut o = String::with_capacity(64 * c.notes.len() + 1024);
     let _ = writeln!(o, "osu file format v14\n\n[General]");
     if !sf.music.is_empty() {
@@ -413,6 +514,23 @@ pub fn to_osu(sf: &Simfile, c: &SmChart, sm_path: &Path) -> String {
     let _ = writeln!(o, "BeatmapID:0\nBeatmapSetID:-1\n\n[Difficulty]\nHPDrainRate:8\nCircleSize:{}\nOverallDifficulty:8\nApproachRate:5\nSliderMultiplier:1\nSliderTickRate:1\n\n[TimingPoints]", c.keys);
     for &(t, bpm) in &c.bpm_times {
         let _ = writeln!(o, "{},{},4,1,0,100,1,0", t.round(), 60_000.0 / bpm);
+    }
+    if !c.specials.is_empty() {
+        // Read by josu's player when "Allow special" is on; osu! and the
+        // difficulty calculators skip the unknown section.
+        let _ = writeln!(o, "\n[JosuSpecial]");
+        for sp in &c.specials {
+            let kind = match sp.kind {
+                SpecialKind::Mine => "mine",
+                SpecialKind::Fake => "fake",
+                SpecialKind::Lift => "lift",
+                SpecialKind::Roll => "roll",
+            };
+            let _ = match sp.end {
+                Some(e) => writeln!(o, "{kind},{},{},{}", sp.col, sp.time.round(), e.round()),
+                None => writeln!(o, "{kind},{},{}", sp.col, sp.time.round()),
+            };
+        }
     }
     let _ = writeln!(o, "\n[HitObjects]");
     for &(col, s, e) in &c.notes {
@@ -474,5 +592,29 @@ mod tests {
         // and beat 2 comes right after beat 1.
         let t: Vec<f64> = c.notes.iter().map(|n| n.1).collect();
         assert_eq!(t, vec![0.0, 500.0, 1000.0]);
+    }
+
+    #[test]
+    fn specials_kept_apart_from_notes() {
+        let ssc = "#TITLE:S;\n#OFFSET:0;\n#BPMS:0=120;\n#FAKES:3=1;\n#NOTEDATA:;\n\
+#STEPSTYPE:dance-single;\n#NOTES:\nM100\n0L00\n00F0\n0001\n;\n";
+        let c = &parse(ssc).charts[0];
+        // The lift stays a tap for ratings; mines, fakes and the note inside
+        // the fake section are not notes.
+        let t: Vec<(usize, f64)> = c.notes.iter().map(|n| (n.0, n.1)).collect();
+        assert_eq!(t, vec![(1, 0.0), (1, 500.0)]);
+        let sp: Vec<(SpecialKind, usize, f64)> =
+            c.specials.iter().map(|s| (s.kind, s.col, s.time)).collect();
+        assert_eq!(
+            sp,
+            vec![
+                (SpecialKind::Mine, 0, 0.0),
+                (SpecialKind::Lift, 1, 500.0),
+                (SpecialKind::Fake, 2, 1000.0),
+                (SpecialKind::Fake, 3, 1500.0),
+            ]
+        );
+        let osu = to_osu(&parse(ssc), c, Path::new("C:/x/s.ssc"));
+        assert!(osu.contains("[JosuSpecial]\nmine,0,0\nlift,1,500\nfake,2,1000\nfake,3,1500\n"));
     }
 }

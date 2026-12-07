@@ -45,6 +45,9 @@ struct Settings {
     all_sets: bool,
     jobs: usize,
     rate_on_start: bool,
+    /// Rate plays: the pitch goes up and down with the rate
+    /// instead of staying the same.
+    rate_pitch: bool,
     /// Hide filler difficulties packs ship so they show in the song list
     /// ("delete this", a handful of notes over the whole audio).
     hide_fillers: bool,
@@ -56,6 +59,8 @@ struct Settings {
     offset_ms: f64,
     /// Nudge offset_ms toward the mean hit error after each play.
     auto_offset: bool,
+    /// Play Etterna-only objects (mines, fakes, lifts) in charts that have them.
+    allow_special: bool,
     volume: f32,
     skin: String,
     /// Follow the map's BPM changes and SV.
@@ -82,11 +87,13 @@ impl Default for Settings {
             all_sets: true,
             jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
             rate_on_start: true,
+            rate_pitch: false,
             hide_fillers: true,
             play_keys: ["D", "F", "J", "K"].map(String::from),
             scroll_ms: 450.0,
             offset_ms: 0.0,
             auto_offset: true,
+            allow_special: false,
             volume: 0.6,
             skin: "josu".into(),
             sv: true,
@@ -235,6 +242,8 @@ enum SortKey {
     Artist,
     Title,
     Difficulty,
+    Pack,
+    Mapper,
 }
 
 /// Sort value of one cell. `None` (empty cell) always sorts last.
@@ -271,6 +280,20 @@ fn game_of(m: &josu_core::osu::MapInfo) -> &'static str {
         Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("qua")) => "Quaver",
         Some(_) => "Etterna",
         None => "osu!",
+    }
+}
+
+/// Etterna pack a chart belongs to: the folder above its song folder
+/// (Songs/<pack>/<song>/chart.sm). Empty for osu! and Quaver maps.
+fn pack_of(m: &josu_core::osu::MapInfo) -> &str {
+    match &m.source {
+        Some(p) if game_of(m) == "Etterna" => p
+            .parent()
+            .and_then(|song| song.parent())
+            .and_then(|pack| pack.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(""),
+        _ => "",
     }
 }
 
@@ -369,6 +392,8 @@ struct App {
     dan_filter: Option<String>,
     role_filter: Option<String>,
     skill_filter: Option<String>,
+    game_filter: Option<String>,
+    game_counts: Vec<(String, usize)>,
     /// Roles / skills with how many maps have them (given the other filters).
     role_counts: Vec<(String, usize)>,
     skill_counts: Vec<(String, usize)>,
@@ -392,6 +417,13 @@ struct App {
     /// Column waiting for a key press in the Skin tab.
     binding: Option<usize>,
     skin_msg: String,
+    /// Rates window: open, the map it shows (index into `rated`), the rate.
+    rates_open: bool,
+    rate_pick: Option<usize>,
+    rate: f64,
+    /// Ratings at rates already worked out, by (map, rate in hundredths).
+    rate_cache: HashMap<(PathBuf, i64), josu_core::rate::RateInfo>,
+    rate_job: Option<((PathBuf, i64), mpsc::Receiver<josu_core::rate::RateInfo>)>,
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -462,6 +494,8 @@ impl App {
             dan_filter: None,
             role_filter: None,
             skill_filter: None,
+            game_filter: None,
+            game_counts: vec![],
             role_counts: vec![],
             skill_counts: vec![],
             sort: SortKey::Dan,
@@ -480,6 +514,11 @@ impl App {
             textures: skin::Textures::default(),
             binding: None,
             skin_msg: String::new(),
+            rates_open: false,
+            rate_pick: None,
+            rate: 1.0,
+            rate_cache: HashMap::new(),
+            rate_job: None,
         };
         app.skin = load_skin(&app.settings.skin);
         // `josu-app --demo` opens straight into the skin test chart.
@@ -591,6 +630,7 @@ impl App {
         };
         let mut roles: HashMap<String, usize> = HashMap::new();
         let mut skills: HashMap<String, usize> = HashMap::new();
+        let mut games: HashMap<String, usize> = HashMap::new();
         let mut v: Vec<usize> = Vec::new();
         for (i, r) in self.rated.iter().enumerate() {
             let Ok(d) = &r.result else { continue };
@@ -601,30 +641,41 @@ impl App {
                 continue;
             }
             if !q.is_empty()
-                && ![&r.map.artist, &r.map.title, &r.map.version, &r.map.creator]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&q))
+                && ![
+                    r.map.artist.as_str(),
+                    &r.map.title,
+                    &r.map.version,
+                    &r.map.creator,
+                    pack_of(&r.map),
+                ]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&q))
             {
                 continue;
             }
             let role = d.primary_role.as_deref().filter(|s| !s.is_empty());
             let skill = top_skill(d);
-            let (role_ok, skill_ok) = (
+            let game = game_of(&r.map);
+            let (role_ok, skill_ok, game_ok) = (
                 matches(&self.role_filter, role),
                 matches(&self.skill_filter, skill.as_deref()),
+                matches(&self.game_filter, Some(game)),
             );
             // Each list counts the maps the other filters let through.
-            if skill_ok {
+            if skill_ok && game_ok {
                 if let Some(x) = role {
                     *roles.entry(x.to_string()).or_default() += 1;
                 }
             }
-            if role_ok {
+            if role_ok && game_ok {
                 if let Some(x) = &skill {
                     *skills.entry(x.clone()).or_default() += 1;
                 }
             }
             if role_ok && skill_ok {
+                *games.entry(game.to_string()).or_default() += 1;
+            }
+            if role_ok && skill_ok && game_ok {
                 v.push(i);
             }
         }
@@ -635,6 +686,7 @@ impl App {
         };
         self.role_counts = sorted(roles);
         self.skill_counts = sorted(skills);
+        self.game_counts = sorted(games);
         let r = &self.rated;
         let sort = self.sort;
         let text = |s: &str| (!s.is_empty()).then(|| SortVal::Text(s.to_lowercase()));
@@ -653,6 +705,8 @@ impl App {
                 SortKey::Artist => text(&m.artist),
                 SortKey::Title => text(&m.title),
                 SortKey::Difficulty => text(&m.version),
+                SortKey::Pack => text(pack_of(m)),
+                SortKey::Mapper => text(&m.creator),
             };
             (primary, dp.unwrap_or(-1.0)) // ties broken by DP
         };
@@ -717,7 +771,7 @@ impl App {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("artist, title, difficulty, mapper")
+                        .hint_text("artist, title, difficulty, pack, mapper")
                         .desired_width(260.0),
                 )
                 .changed()
@@ -744,6 +798,13 @@ impl App {
                 "All skills",
                 &mut self.skill_filter,
                 &self.skill_counts,
+            );
+            changed |= filter_combo(
+                ui,
+                "game_filter",
+                "All games",
+                &mut self.game_filter,
+                &self.game_counts,
             );
             if changed {
                 self.view_dirty = true;
@@ -785,6 +846,15 @@ e.g. the \"delete this\" entries map packs include",
                         };
                     }
                 }
+                if ui
+                    .add_enabled(!self.rated.is_empty(), egui::Button::new("Rates…"))
+                    .on_hover_text(
+                        "Star rating, MSD and Reform dan of a map at another rate.\nClick a difficulty in the list to pick the map.",
+                    )
+                    .clicked()
+                {
+                    self.rates_open = true;
+                }
             });
         });
         ui.add_space(4.0);
@@ -792,6 +862,195 @@ e.g. the \"delete this\" entries map packs include",
             self.rebuild_view();
         }
         self.table(ui);
+        self.rates_window(ui.ctx());
+    }
+
+    /// The Rates window: the picked map's star rating, MSD and Reform dan at
+    /// a chosen rate, next to its 1.0x values.
+    fn rates_window(&mut self, ctx: &egui::Context) {
+        if !self.rates_open {
+            return;
+        }
+        // Collect a finished calculation.
+        if let Some((key, rx)) = &self.rate_job {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.rate_cache.insert(key.clone(), info);
+                    self.rate_job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.rate_job = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            }
+        }
+        let picked = self
+            .rate_pick
+            .and_then(|i| self.rated.get(i))
+            .and_then(|r| r.result.as_ref().ok().map(|d| (r, d)));
+        let key = picked.map(|(r, _)| (r.map.path.clone(), (self.rate * 100.0).round() as i64));
+        // Start the next calculation (one at a time, so dragging the slider
+        // doesn't pile them up).
+        if let Some(k) = &key {
+            if k.1 != 100 && !self.rate_cache.contains_key(k) && self.rate_job.is_none() {
+                let (tx, rx) = mpsc::channel();
+                let (path, rate) = (k.0.clone(), k.1 as f64 / 100.0);
+                std::thread::spawn(move || {
+                    let _ = tx.send(josu_core::rate::rate_info(&path, rate));
+                });
+                self.rate_job = Some((k.clone(), rx));
+                ctx.request_repaint();
+            }
+        }
+        let mut open = self.rates_open;
+        let mut rate = self.rate;
+        let mut pitch = self.settings.rate_pitch;
+        let (mut pitch_changed, mut play_at) = (false, None);
+        egui::Window::new("Rates")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                let Some((r, base)) = picked else {
+                    ui.label("Click a difficulty in the list to pick a map.");
+                    return;
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} - {} [{}]",
+                        r.map.artist, r.map.title, r.map.version
+                    ))
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Rate");
+                    ui.add(
+                        egui::Slider::new(&mut rate, 0.5..=2.0)
+                            .step_by(0.05)
+                            .fixed_decimals(2)
+                            .suffix("x"),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for q in [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6] {
+                        if ui
+                            .selectable_label((rate - q).abs() < 1e-6, format!("{q:.1}x"))
+                            .clicked()
+                        {
+                            rate = q;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let at = key.as_ref().and_then(|k| self.rate_cache.get(k));
+                let dan_text = |d: &josu_core::dan::DanResult| match (&d.reform, &d.sublevel) {
+                    (Some(a), Some(b)) => format!("{a} {b}"),
+                    (Some(a), None) => a.clone(),
+                    _ => "–".into(),
+                };
+                let base_dan = dan_text(base);
+                let base_stars = batch::osu_stars(base);
+                egui::Grid::new("rates_grid")
+                    .num_columns(3)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("");
+                        ui.label(egui::RichText::new("1.00x").weak());
+                        ui.label(egui::RichText::new(format!("{rate:.2}x")).strong());
+                        ui.end_row();
+                        let pending = || egui::RichText::new("…").weak();
+                        let same = (rate - 1.0).abs() < 1e-6;
+                        // Star rating
+                        ui.label("Star rating");
+                        let s = |v: Option<f64>| v.map_or("–".into(), |v| format!("{v:.2}★"));
+                        ui.label(s(base_stars));
+                        if same {
+                            ui.label(egui::RichText::new(s(base_stars)).strong());
+                        } else if let Some(i) = at {
+                            ui.label(egui::RichText::new(s(i.stars)).strong());
+                        } else {
+                            ui.label(pending());
+                        }
+                        ui.end_row();
+                        // MSD
+                        ui.label("MSD");
+                        let m = |v: Option<f64>| v.map_or("–".into(), |v| format!("{v:.2}"));
+                        let b = ui.label(m(base.overall_msd));
+                        if let Some(t) = skills_tooltip(base) {
+                            b.on_hover_text(t);
+                        }
+                        if same {
+                            ui.label(egui::RichText::new(m(base.overall_msd)).strong());
+                        } else if let Some(i) = at {
+                            let l = ui.label(
+                                egui::RichText::new(m(i.msd.map(|x| x.0))).strong(),
+                            );
+                            if let Some(t) = i.dan.as_ref().ok().and_then(skills_tooltip) {
+                                l.on_hover_text(t);
+                            }
+                        } else {
+                            ui.label(pending());
+                        }
+                        ui.end_row();
+                        // Reform dan
+                        ui.label("Reform dan");
+                        ui.label(&base_dan);
+                        if same {
+                            ui.label(egui::RichText::new(&base_dan).strong());
+                        } else if let Some(i) = at {
+                            match &i.dan {
+                                Ok(d) => {
+                                    // Never easier at a faster rate (or harder at a slower one).
+                                    let (bdp, dp) = (base.dp.unwrap_or(0.0), d.dp.unwrap_or(0.0));
+                                    let keep = (rate > 1.0 && dp < bdp) || (rate < 1.0 && dp > bdp);
+                                    let shown = if keep { base } else { d };
+                                    ui.label(egui::RichText::new(dan_text(shown)).strong())
+                                        .on_hover_text(format!(
+                                            "Dan position {:.2}",
+                                            shown.dp.unwrap_or(0.0)
+                                        ));
+                                }
+                                Err(e) => {
+                                    ui.label("–").on_hover_text(e);
+                                }
+                            }
+                        } else {
+                            ui.label(pending());
+                        }
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(egui::RichText::new(format!("▶ Play at {rate:.2}x")).strong())
+                        .clicked()
+                    {
+                        play_at = Some((r.map.path.clone(), rate));
+                    }
+                    if ui
+                        .checkbox(&mut pitch, "Change pitch with rate")
+                        .on_hover_text(
+                            "On: the song gets higher when faster and lower when slower, like a record played faster.\nOff: the pitch stays the same (time stretch, like DT).",
+                        )
+                        .changed()
+                    {
+                        pitch_changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.weak(
+                    "Stars use osu!'s calculation at that rate and MSD Etterna's (MinaCalc). The dan is DanOverlay's estimate on the chart sped up to that rate: close to DanOverlay's own rate handling, not identical.",
+                );
+            });
+        self.rates_open = open;
+        self.rate = rate;
+        if pitch_changed {
+            self.settings.rate_pitch = pitch;
+            let _ = self.settings.save();
+        }
+        if let Some((path, rate)) = play_at {
+            self.start_play_at(&path, rate);
+        }
     }
 
     fn table(&mut self, ui: &mut egui::Ui) {
@@ -805,6 +1064,8 @@ e.g. the \"delete this\" entries map packs include",
         let show_ln = has(|d| &d.ln_course);
         let mut clicked: Option<SortKey> = None;
         let mut play_req: Option<PathBuf> = None;
+        let mut rate_pick: Option<usize> = None;
+        let mut open_rates = false;
         let mut tb = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -826,7 +1087,9 @@ e.g. the \"delete this\" entries map packs include",
             .column(Column::initial(60.0)) // game
             .column(Column::initial(170.0).clip(true)) // artist
             .column(Column::initial(240.0).clip(true)) // title
-            .column(Column::remainder().clip(true)); // difficulty
+            .column(Column::initial(240.0).clip(true)) // difficulty
+            .column(Column::initial(200.0).clip(true)) // pack
+            .column(Column::remainder().clip(true)); // mapper
         let arrow = |k: SortKey, name: &str, sort: SortKey, desc: bool| {
             if k == sort {
                 format!("{name} {}", if desc { "▼" } else { "▲" })
@@ -878,10 +1141,13 @@ e.g. the \"delete this\" entries map packs include",
             sortable(&mut h, SortKey::Artist, "Artist");
             sortable(&mut h, SortKey::Title, "Title");
             sortable(&mut h, SortKey::Difficulty, "Difficulty");
+            sortable(&mut h, SortKey::Pack, "Pack");
+            sortable(&mut h, SortKey::Mapper, "Mapper");
         })
         .body(|body| {
             body.rows(20.0, self.view.len(), |mut row| {
-                let r = &self.rated[self.view[row.index()]];
+                let idx = self.view[row.index()];
+                let r = &self.rated[idx];
                 let Ok(d) = &r.result else { return };
                 let s = |o: &Option<String>| o.clone().unwrap_or_default();
                 let dan = match (&d.reform, &d.sublevel) {
@@ -963,6 +1229,9 @@ e.g. the \"delete this\" entries map packs include",
                         egui::RichText::new(&r.map.version)
                     };
                     let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                    if resp.clicked() {
+                        rate_pick = Some(idx);
+                    }
                     let path = r.map.path.clone();
                     // For Etterna / Quaver charts, show the .sm / .qua itself rather than the converted .osu.
                     let file = r.map.source.clone().unwrap_or_else(|| path.clone());
@@ -973,6 +1242,11 @@ e.g. the \"delete this\" entries map packs include",
                         .context_menu(|ui| {
                             if ui.button("▶ Play").clicked() {
                                 play_req = Some(path.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Rates…").clicked() {
+                                rate_pick = Some(idx);
+                                open_rates = true;
                                 ui.close_menu();
                             }
                             if ui.button("Show file in Explorer").clicked() {
@@ -987,6 +1261,16 @@ e.g. the \"delete this\" entries map packs include",
                             }
                         });
                 });
+                row.col(|ui| {
+                    ui.label(pack_of(&r.map));
+                });
+                row.col(|ui| {
+                    if r.map.creator.is_empty() {
+                        ui.label(missing("unknown"));
+                    } else {
+                        ui.label(&r.map.creator);
+                    }
+                });
             });
         });
         if let Some(k) = clicked {
@@ -997,6 +1281,12 @@ e.g. the \"delete this\" entries map packs include",
                 self.sort_desc = false;
             }
             self.view_dirty = true;
+        }
+        if let Some(i) = rate_pick {
+            self.rate_pick = Some(i);
+        }
+        if open_rates {
+            self.rates_open = true;
         }
         if let Some(p) = play_req {
             self.start_play(&p);
@@ -1018,6 +1308,9 @@ e.g. the \"delete this\" entries map packs include",
             volume: self.settings.volume,
             sv: self.settings.sv,
             rules: self.rules(),
+            allow_special: self.settings.allow_special,
+            rate: 1.0,
+            rate_pitch: self.settings.rate_pitch,
         }
     }
 
@@ -1065,7 +1358,12 @@ e.g. the \"delete this\" entries map packs include",
     }
 
     fn start_play(&mut self, path: &Path) {
-        let chart = match chart::Chart::load(path) {
+        self.start_play_at(path, 1.0);
+    }
+
+    /// Play a map at a music rate (1.0 = as is).
+    fn start_play_at(&mut self, path: &Path, rate: f64) {
+        let chart = match chart::Chart::load_rate(path, rate) {
             Ok(c) => c,
             Err(e) => {
                 self.status = format!("Can't play this map: {e}");
@@ -1140,7 +1438,9 @@ e.g. the \"delete this\" entries map packs include",
                 m.stars = a.stars();
             }
         }
-        self.play = Some(play::Play::new(chart, audio, self.play_options()));
+        let mut opts = self.play_options();
+        opts.rate = rate;
+        self.play = Some(play::Play::new(chart, audio, opts));
     }
 
     /// Send the current screen to the live data API (about 20 times a second).
@@ -1402,6 +1702,10 @@ e.g. the \"delete this\" entries map packs include",
                     ui.label("Volume");
                     ui.add(egui::Slider::new(&mut self.settings.volume, 0.0..=1.0));
                     ui.end_row();
+                    ui.label("Allow special");
+                    ui.checkbox(&mut self.settings.allow_special, "Etterna mines, fakes and lifts")
+                        .on_hover_text("Adds the Etterna-only objects a chart has. Mines: don't press (hitting one costs 7 Wife3 points). Fakes: shown, never judged. Lifts: judged when you let go. Ratings (dans, MSD, stars) don't change.");
+                    ui.end_row();
                     ui.label("Judging");
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -1454,6 +1758,7 @@ e.g. the \"delete this\" entries map packs include",
                     || self.settings.scroll_ms != before.scroll_ms
                     || self.settings.offset_ms != before.offset_ms
                     || self.settings.auto_offset != before.auto_offset
+                    || self.settings.allow_special != before.allow_special
                     || self.settings.volume != before.volume
                     || self.settings.sv != before.sv
                     || self.settings.rules != before.rules
@@ -1695,7 +2000,7 @@ impl eframe::App for App {
                         if p.chart.path.as_os_str().is_empty() {
                             self.start_demo();
                         } else {
-                            self.start_play(&p.chart.path);
+                            self.start_play_at(&p.chart.path, p.rate());
                         }
                     }
                 }

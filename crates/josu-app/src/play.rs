@@ -140,6 +140,13 @@ impl Rules {
 }
 
 const WIFE_MISS: f64 = -5.5;
+/// Etterna's Wife3 penalty for hitting a mine.
+const WIFE_MINE: f64 = -7.0;
+/// A roll dies if its column isn't tapped again within this long
+/// (Etterna's roll window).
+const ROLL_WINDOW_MS: f64 = 500.0;
+/// A mine is hit if its column is down within this long of it.
+const MINE_WINDOW_MS: f64 = 75.0;
 const WIFE_HOLD_DROP: f64 = -4.5;
 /// Etterna lets a hold go this long before dropping it.
 const HOLD_LEEWAY_MS: f64 = 250.0;
@@ -186,6 +193,14 @@ fn judge(err: f64, w: &[f64; 6], scale: f64) -> Judgement {
     Judgement::Miss
 }
 
+/// How much of its usual step the automatic offset takes after a play with
+/// this unstable rate: all of it up to UR 150, nothing from UR 600, in a
+/// straight line between. A messy play (mashing, a hard chart) says little
+/// about audio latency.
+fn offset_weight(ur: f64) -> f64 {
+    ((600.0 - ur) / (600.0 - 150.0)).clamp(0.0, 1.0)
+}
+
 /// Space skips ahead when the next note is at least this far away…
 const SKIP_GAP_MS: f64 = 5000.0;
 /// …to this long before it.
@@ -208,6 +223,14 @@ pub struct PlayOptions {
     pub sv: bool,
     /// None = osu! rules at the map's own OD.
     pub rules: Option<Rules>,
+    /// Play Etterna-only objects: mines, fakes and lifts.
+    pub allow_special: bool,
+    /// Music rate (1.2 = 20 % faster). The chart must be loaded at the same
+    /// rate ([`Chart::load_rate`]).
+    pub rate: f64,
+    /// At a rate other than 1.0: false = keep the song's pitch (time
+    /// stretch), true = pitch goes up and down with the rate.
+    pub rate_pitch: bool,
 }
 
 struct NoteState {
@@ -229,6 +252,163 @@ pub struct Results {
     pub holds: (usize, usize),
     /// Audio offset before and after the automatic adjustment.
     pub new_offset: Option<(f64, f64)>,
+    /// Mines (hit, total); total 0 when the chart has none or they're off.
+    pub mines: (usize, usize),
+    /// Manip score and accuracy (see [`manip`]).
+    pub manip: Option<Manip>,
+    /// Too fast / too slow (see [`rush`]).
+    pub rush: Option<Rush>,
+    /// Key presses that hit no note, and all key presses.
+    pub vibro: (usize, usize),
+}
+
+/// Notes closer together than this are a chord, meant to be hit together.
+const MANIP_CHORD_MS: f64 = 10.0;
+/// Notes further apart than this aren't a fast pattern; pressing them
+/// together would be a plain mistake, not manip.
+const MANIP_MAX_GAP_MS: f64 = 200.0;
+/// A pair counts as manipped when its presses are this much closer together
+/// than the notes (a quarter of the gap), or in the wrong order.
+const MANIP_SQUEEZE: f64 = 0.25;
+/// Fewer pairs than this and there's no score.
+const MANIP_MIN_PAIRS: usize = 20;
+
+/// What [`rush`] found. All parts are percentages of the density-weighted
+/// hits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rush {
+    /// Hits worse than Great pressed early.
+    pub fast: f64,
+    /// Hits worse than Great pressed late.
+    pub slow: f64,
+    /// How many hits each of those is.
+    pub fast_n: usize,
+    pub slow_n: usize,
+}
+
+impl Rush {
+    /// Positive = rushing, negative = dragging.
+    pub fn score(&self) -> f64 {
+        self.fast - self.slow
+    }
+}
+
+/// Notes within this long either side of a note set its density.
+const RUSH_DENSITY_MS: f64 = 500.0;
+
+/// Too fast / too slow: of the notes you hit, the share hit worse than Great
+/// early (too fast) and late (too slow). Each hit is weighted by how many
+/// notes are within half a second of it, so a rushed note in a dense stream
+/// counts for more than one in a slow part.
+pub fn rush(notes: &[crate::chart::Note], press: &[Option<f64>], rules: Rules) -> Option<Rush> {
+    let mut starts: Vec<f64> = notes.iter().map(|n| n.start).collect();
+    starts.sort_by(f64::total_cmp);
+    let great = rules.windows()[2];
+    let (mut all, mut fast, mut slow) = (0.0, 0.0, 0.0);
+    let (mut fast_n, mut slow_n) = (0, 0);
+    for (n, p) in notes.iter().zip(press) {
+        let Some(p) = p else { continue };
+        let lo = starts.partition_point(|&t| t < n.start - RUSH_DENSITY_MS);
+        let hi = starts.partition_point(|&t| t <= n.start + RUSH_DENSITY_MS);
+        let w = (hi - lo) as f64;
+        all += w;
+        let err = p - n.start;
+        if err < -great {
+            fast += w;
+            fast_n += 1;
+        } else if err > great {
+            slow += w;
+            slow_n += 1;
+        }
+    }
+    (all > 0.0).then(|| Rush {
+        fast: fast / all * 100.0,
+        slow: slow / all * 100.0,
+        fast_n,
+        slow_n,
+    })
+}
+
+/// What [`manip`] found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Manip {
+    /// 0 = every note pressed with its own timing, 100 = all mashed.
+    pub score: f64,
+    /// Note pairs the score is based on.
+    pub pairs: usize,
+    /// Accuracy (0-100, in the rules' own accuracy) of the notes in mashed
+    /// pairs; None when nothing was mashed.
+    pub accuracy: Option<f64>,
+    /// The best that accuracy could have been with every mashed pair pressed
+    /// together exactly in the middle of its two notes.
+    pub best: Option<f64>,
+}
+
+/// One note's worth (0-1) at `err` ms: osu! points / 300, or Wife3 / 2
+/// (negative Wife3 counts as 0).
+fn note_value(rules: Rules, err: f64) -> f64 {
+    match rules {
+        Rules::Osu { .. } => judge(err, &rules.windows(), 1.0).osu_points() / 300.0,
+        Rules::Etterna { judge } => (wife3(err, Rules::judge_scale(judge)) / 2.0).max(0.0),
+    }
+}
+
+/// Manip score. Pairs: notes back to back in different columns, 10-200 ms
+/// apart, both pressed. A pair is squeezed when its presses are less than a
+/// quarter of its gap apart (or in the wrong order). The score is the share
+/// of notes in such pairs that are in a squeezed one: 0 = every note pressed
+/// with its own timing, 100 = every note mashed together with a neighbour
+/// (a trill played as chords).
+///
+/// Manip accuracy is how well the mashed notes were judged. Pressed together,
+/// a pair is best hit exactly halfway between its notes, each then off by
+/// half the gap: missing the middle costs accuracy, and so does mashing a
+/// pair so wide that even the middle only gives a 100 or 50.
+pub fn manip(notes: &[crate::chart::Note], press: &[Option<f64>], rules: Rules) -> Option<Manip> {
+    let mut order: Vec<usize> = (0..notes.len()).collect();
+    order.sort_by(|&a, &b| notes[a].start.total_cmp(&notes[b].start));
+    let mut pairs = 0usize;
+    // Per note: in an eligible pair, in a squeezed pair.
+    let mut paired = vec![false; notes.len()];
+    let mut squeezed = vec![false; notes.len()];
+    // Per mashed note: the gap of the (first) mashed pair it is in.
+    let mut half_gap = vec![0.0f64; notes.len()];
+    for w in order.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let gap = notes[b].start - notes[a].start;
+        if notes[a].col == notes[b].col || !(MANIP_CHORD_MS..=MANIP_MAX_GAP_MS).contains(&gap) {
+            continue;
+        }
+        let (Some(pa), Some(pb)) = (press[a], press[b]) else {
+            continue;
+        };
+        pairs += 1;
+        paired[a] = true;
+        paired[b] = true;
+        if pb - pa < gap * MANIP_SQUEEZE {
+            for i in [a, b] {
+                if !squeezed[i] {
+                    squeezed[i] = true;
+                    half_gap[i] = gap / 2.0;
+                }
+            }
+        }
+    }
+    if pairs < MANIP_MIN_PAIRS {
+        return None;
+    }
+    let total = paired.iter().filter(|p| **p).count();
+    let mashed: Vec<usize> = (0..notes.len()).filter(|&i| squeezed[i]).collect();
+    let mean = |f: &dyn Fn(usize) -> f64| {
+        (!mashed.is_empty())
+            .then(|| mashed.iter().map(|&i| f(i)).sum::<f64>() / mashed.len() as f64 * 100.0)
+    };
+    Some(Manip {
+        score: mashed.len() as f64 / total.max(1) as f64 * 100.0,
+        pairs,
+        accuracy: mean(&|i| note_value(rules, press[i].unwrap() - notes[i].start)),
+        best: mean(&|i| note_value(rules, half_gap[i])),
+    })
 }
 
 impl Results {
@@ -277,6 +457,8 @@ pub struct Play {
     holding: [Option<usize>; KEYS],
     pressed: [bool; KEYS],
     key_counts: [u32; KEYS],
+    /// Key presses that hit no note (see [`Results::vibro`]).
+    ghost: usize,
     light: [Option<Instant>; KEYS],
     counts: [usize; 6],
     combo: usize,
@@ -288,6 +470,20 @@ pub struct Play {
     wife: f64,
     wife_max: f64,
     holds: (usize, usize),
+    /// With "Allow special": mines per column as (time, hit), the next
+    /// unresolved one per column, mines hit; fakes (drawn, never judged); and
+    /// which notes are lifts (judged on release).
+    mines: [Vec<(f64, bool)>; KEYS],
+    next_mine: [usize; KEYS],
+    mines_hit: usize,
+    fakes: Vec<josu_core::sm::Special>,
+    lift: Vec<bool>,
+    /// When each note was pressed (for the manip score).
+    press_at: Vec<Option<f64>>,
+    /// Notes that are rolls, and per column the last tap on a running roll.
+    roll: Vec<bool>,
+    roll_tap: [f64; KEYS],
+    last_mine: Option<Instant>,
     /// Music time = clock_origin.elapsed() - lead_in; once the music plays,
     /// clock_origin is steered to follow the sink's real position.
     clock_origin: Instant,
@@ -316,7 +512,7 @@ impl Play {
         let lead_in = (2000.0 - first).max(1000.0);
         let mut audio_note = None;
         let audio = match audio_path {
-            Some(p) => match start_audio(&p, opts.volume) {
+            Some(p) => match start_audio(&p, opts.volume, opts.rate, opts.rate_pitch) {
                 Ok(a) => Some(a),
                 Err(e) => {
                     audio_note = Some(format!("No sound: {e}"));
@@ -329,7 +525,49 @@ impl Play {
             }
         };
         let n = chart.notes.len();
+        let mut mines: [Vec<(f64, bool)>; KEYS] = Default::default();
+        let mut fakes = Vec::new();
+        let mut lift = vec![false; n];
+        let mut roll = vec![false; n];
+        if opts.allow_special {
+            use josu_core::sm::SpecialKind;
+            for sp in &chart.specials {
+                if sp.col >= KEYS {
+                    continue;
+                }
+                match sp.kind {
+                    SpecialKind::Mine => mines[sp.col].push((sp.time, false)),
+                    SpecialKind::Fake => fakes.push(*sp),
+                    SpecialKind::Roll => {
+                        if let Some(i) = chart.notes.iter().position(|n| {
+                            n.col == sp.col && n.end.is_some() && (n.start - sp.time).abs() < 1.0
+                        }) {
+                            roll[i] = true;
+                        }
+                    }
+                    SpecialKind::Lift => {
+                        if let Some(i) = chart.notes.iter().position(|n| {
+                            n.col == sp.col && n.end.is_none() && (n.start - sp.time).abs() < 1.0
+                        }) {
+                            lift[i] = true;
+                        }
+                    }
+                }
+            }
+            for m in &mut mines {
+                m.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+        }
         Play {
+            mines,
+            next_mine: [0; KEYS],
+            mines_hit: 0,
+            fakes,
+            lift,
+            press_at: vec![None; n],
+            roll,
+            roll_tap: [0.0; KEYS],
+            last_mine: None,
             end_time: chart.last_time(),
             chart,
             opts,
@@ -346,6 +584,7 @@ impl Play {
             holding: [None; KEYS],
             pressed: [false; KEYS],
             key_counts: [0; KEYS],
+            ghost: 0,
             light: [None; KEYS],
             counts: [0; 6],
             combo: 0,
@@ -387,7 +626,14 @@ impl Play {
         }
         let t = self.now();
         let i = self.chart.notes.partition_point(|n| n.start <= t);
-        let next = self.chart.notes.get(i)?.start;
+        let next_note = self.chart.notes.get(i)?.start;
+        // Mines count too: skipping must not jump past them.
+        let next_mine = self
+            .mines
+            .iter()
+            .filter_map(|m| m.iter().find(|(time, _)| *time > t).map(|m| m.0))
+            .fold(f64::INFINITY, f64::min);
+        let next = next_note.min(next_mine);
         (next - t > SKIP_GAP_MS).then_some(next - SKIP_LEAD_MS)
     }
 
@@ -503,19 +749,32 @@ impl Play {
         self.pressed[col] = true;
         self.key_counts[col] += 1;
         self.light[col] = Some(Instant::now());
+        self.hit_mines(col, t, false);
         if self.holding[col].is_some() {
+            self.roll_tap[col] = t; // keeps a roll going
             return;
         }
-        let Some(i) = self.front(col) else { return };
+        let Some(i) = self.front(col) else {
+            self.ghost += 1;
+            return;
+        };
+        if self.lift[i] {
+            return; // judged when the key comes up
+        }
         let note = &self.chart.notes[i];
         let err = t - note.start;
         if err < -self.win[5] {
+            self.ghost += 1;
             return; // too early to count
         }
         let j = judge(err, &self.win, 1.0);
+        if j != Judgement::Miss {
+            self.press_at[i] = Some(t);
+        }
         if note.end.is_some() && j != Judgement::Miss {
             self.state[i].head = Some((j, err));
             self.holding[col] = Some(i);
+            self.roll_tap[col] = t;
             self.show_error(err, j);
         } else {
             self.state[i].done = true;
@@ -523,9 +782,60 @@ impl Play {
         }
     }
 
+    /// A roll that went too long without a tap: NG in Etterna (like a dropped
+    /// hold), a 50 at best under osu! rules.
+    fn drop_roll(&mut self, col: usize, i: usize) {
+        self.holding[col] = None;
+        self.state[i].done = true;
+        let (head, err) = self.state[i].head.unwrap_or((Judgement::Meh, 0.0));
+        if self.rules.is_etterna() {
+            self.record(head, Some(err), false);
+            self.holds.1 += 1;
+            self.wife += WIFE_HOLD_DROP;
+            self.combo = 0;
+        } else {
+            self.record(head.max(Judgement::Meh), Some(err), false);
+        }
+    }
+
+    /// Mines in `col` within the mine window of a press at `t` explode; a key
+    /// that is already down (`held`) sets off only mines that reached the line.
+    fn hit_mines(&mut self, col: usize, t: f64, held: bool) {
+        let mut k = self.next_mine[col];
+        while let Some(&(time, hit)) = self.mines[col].get(k) {
+            if time - t > MINE_WINDOW_MS {
+                break;
+            }
+            if !hit && (time - t).abs() <= MINE_WINDOW_MS && !(held && time > t) {
+                self.mines[col][k].1 = true;
+                self.mines_hit += 1;
+                self.last_mine = Some(Instant::now());
+                if self.rules.is_etterna() {
+                    self.wife += WIFE_MINE;
+                }
+            }
+            k += 1;
+        }
+    }
+
     fn release(&mut self, col: usize, t: f64) {
         self.pressed[col] = false;
+        if self.holding[col].is_some_and(|i| self.roll[i]) {
+            return; // a roll is tapped, not held: only the gap between taps counts
+        }
         let Some(i) = self.holding[col].take() else {
+            // A lift is judged on release, like a tap on press.
+            if let Some(i) = self.front(col) {
+                let err = t - self.chart.notes[i].start;
+                if self.lift[i] && err >= -self.win[5] {
+                    let j = judge(err, &self.win, 1.0);
+                    self.state[i].done = true;
+                    if j != Judgement::Miss {
+                        self.press_at[i] = Some(t);
+                    }
+                    self.record(j, (j != Judgement::Miss).then_some(err), true);
+                }
+            }
             return;
         };
         let end = self.chart.notes[i].end.unwrap_or(self.chart.notes[i].start);
@@ -550,7 +860,22 @@ impl Play {
     /// Misses for notes that went past, and long notes held to the end.
     fn tick(&mut self, t: f64) {
         for col in 0..KEYS {
+            // A mine passing a held key hits; one past its window is avoided.
+            if self.pressed[col] {
+                self.hit_mines(col, t, true);
+            }
+            while let Some(&(time, _)) = self.mines[col].get(self.next_mine[col]) {
+                if t - time <= MINE_WINDOW_MS {
+                    break;
+                }
+                self.next_mine[col] += 1;
+            }
             if let Some(i) = self.holding[col] {
+                let end = self.chart.notes[i].end.unwrap_or(0.0);
+                if self.roll[i] && t < end && t - self.roll_tap[col] > ROLL_WINDOW_MS {
+                    self.drop_roll(col, i);
+                    continue;
+                }
                 if t >= self.chart.notes[i].end.unwrap_or(0.0) {
                     self.holding[col] = None;
                     self.state[i].done = true;
@@ -600,7 +925,8 @@ impl Play {
             && median.abs() > 2.0)
             .then(|| {
                 let old = self.opts.offset_ms;
-                let new = (old + (median * 0.5).clamp(-30.0, 30.0)).clamp(-300.0, 300.0);
+                let step = median * 0.5 * offset_weight(var.sqrt() * 10.0);
+                let new = (old + step.clamp(-30.0, 30.0)).clamp(-300.0, 300.0);
                 (old, new.round())
             })
             .filter(|(old, new)| old != new);
@@ -616,7 +942,19 @@ impl Play {
             total: self.chart.notes.len(),
             holds: self.holds,
             new_offset,
+            mines: (self.mines_hit, self.mines.iter().map(Vec::len).sum()),
+            manip: manip(&self.chart.notes, &self.press_at, self.rules),
+            rush: rush(&self.chart.notes, &self.press_at, self.rules),
+            vibro: (
+                self.ghost,
+                self.key_counts.iter().map(|c| *c as usize).sum(),
+            ),
         });
+    }
+
+    /// The music rate this play runs at.
+    pub fn rate(&self) -> f64 {
+        self.opts.rate
     }
 
     /// osu! accuracy, or Wife3 % for Etterna (100 before anything is judged).
@@ -763,6 +1101,7 @@ impl Play {
         let pos = |time: f64| if sv { self.chart.pos(time) } else { time };
         let now = pos(t);
         let y_of = |time: f64| hit_y - ((pos(time) - now) / self.opts.scroll_ms) as f32 * span;
+        let monotonic = !sv || self.chart.monotonic();
         let mut light = [0.0f32; KEYS];
         for c in 0..KEYS {
             if let Some(at) = self.light[c] {
@@ -778,11 +1117,61 @@ impl Play {
             st.keys(&painter, skin, tex, &self.pressed);
         }
 
+        // Fakes (never judged) and mines, under the notes.
+        let visible = |y: f32| y > full.top() - 60.0 && y < full.bottom() + 60.0;
+        for f in &self.fakes {
+            let r = cols[f.col];
+            let head = y_of(f.time);
+            let tail = f.end.map_or(head, y_of);
+            if !visible(head) && !visible(tail) && !(tail < full.top() && head > full.bottom()) {
+                continue;
+            }
+            if head < hit_y - 1.0 || f.end.is_some_and(|_| tail < hit_y) {
+                let h = skin.note_height * scale;
+                let top = tail.min(head) - h;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(r.left() + 1.0, top.max(full.top() - 60.0)),
+                        Pos2::new(r.right() - 1.0, head.min(hit_y)),
+                    ),
+                    Rounding::same(2.0 * scale),
+                    Color32::from_white_alpha(40),
+                );
+            }
+        }
+        for (c, list) in self.mines.iter().enumerate() {
+            let r = cols[c];
+            for &(time, hit) in &list[self.next_mine[c]..] {
+                let y = y_of(time);
+                if y < full.top() - 60.0 {
+                    if monotonic {
+                        break;
+                    }
+                    continue;
+                }
+                if hit || !visible(y) {
+                    continue;
+                }
+                let s = (r.width() * 0.28).min(26.0 * scale);
+                let ctr = Pos2::new(r.center().x, y - s);
+                let pts = vec![
+                    Pos2::new(ctr.x, ctr.y - s),
+                    Pos2::new(ctr.x + s, ctr.y),
+                    Pos2::new(ctr.x, ctr.y + s),
+                    Pos2::new(ctr.x - s, ctr.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    Color32::from_rgb(150, 20, 30),
+                    Stroke::new(2.0_f32, Color32::from_rgb(255, 120, 120)),
+                ));
+            }
+        }
+
         // Notes.
         // Scroll position usually only grows with time, so the first note past
         // the top of the screen ends the column (not with negative SV).
         let horizon = now + self.opts.scroll_ms * 1.05;
-        let monotonic = !sv || self.chart.monotonic();
         for c in 0..KEYS {
             let r = cols[c];
             let start_idx = self.next[c];
@@ -800,16 +1189,73 @@ impl Play {
                 let held = self.holding[c] == Some(i);
                 let head_y = if held { hit_y } else { y_of(n.start) };
                 match n.end {
-                    Some(end) => draw_ln(
-                        &painter,
-                        skin,
-                        tex,
-                        c,
-                        r,
-                        head_y,
-                        y_of(end).max(full.top() - 50.0),
-                        scale,
-                    ),
+                    Some(end) => {
+                        let tail_y = y_of(end).max(full.top() - 50.0);
+                        draw_ln(&painter, skin, tex, c, r, head_y, tail_y, scale);
+                        if self.roll[i] {
+                            // Start above the head note (skin images can be taller than note_height).
+                            let head_img = if skin.images.head[c].is_some() {
+                                &skin.images.head[c]
+                            } else {
+                                &skin.images.note[c]
+                            };
+                            let head_h =
+                                tex.get(head_img)
+                                    .map_or(skin.note_height * scale, |(_, size)| {
+                                        size[1] / size[0].max(1.0) * skin.note_scale_width() * scale
+                                    });
+                            // Etterna's roll body (DivideByZero, which
+                            // MultiplyByZero uses): per note width of 64 px, a
+                            // 14x6 dash in the middle every 32 px and a pair of
+                            // 6x14 side bars every 64 px, nothing in between.
+                            // The pattern is fixed on screen, scaled to the
+                            // column, and pinned to the roll so it scrolls with
+                            // it even while the head sits on the hit line.
+                            let u = r.width() / 64.0;
+                            let d = (32.0 * u / span) as f64 * self.opts.scroll_ms;
+                            let p0 = pos(n.start);
+                            let top_of_head = head_y - head_h - 2.0;
+                            let first = ((hit_y - top_of_head) / span) as f64 * self.opts.scroll_ms
+                                + now
+                                - p0;
+                            let k0 = ((first / d).ceil() as i64).max(1);
+                            let white = Color32::from_white_alpha(235);
+                            for k in k0..k0 + 2000 {
+                                let p = p0 + k as f64 * d;
+                                let y = hit_y - ((p - now) / self.opts.scroll_ms) as f32 * span;
+                                if y <= tail_y || y < full.top() - 20.0 * u {
+                                    if monotonic {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if y >= top_of_head {
+                                    continue;
+                                }
+                                let cx = r.center().x;
+                                painter.rect_filled(
+                                    Rect::from_center_size(
+                                        Pos2::new(cx, y),
+                                        Vec2::new(14.0 * u, 6.0 * u),
+                                    ),
+                                    Rounding::ZERO,
+                                    white,
+                                );
+                                if k % 2 == 1 {
+                                    for x in [r.left() + 6.0 * u, r.right() - 6.0 * u] {
+                                        painter.rect_filled(
+                                            Rect::from_center_size(
+                                                Pos2::new(x, y),
+                                                Vec2::new(6.0 * u, 14.0 * u),
+                                            ),
+                                            Rounding::ZERO,
+                                            white,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     None => draw_note(
                         &painter,
                         skin,
@@ -917,6 +1363,29 @@ impl Play {
             );
             y += 20.0;
         }
+        let total_mines: usize = self.mines.iter().map(Vec::len).sum();
+        if total_mines > 0 {
+            painter.text(
+                Pos2::new(rx, y),
+                Align2::RIGHT_TOP,
+                format!("Mines  {}", self.mines_hit),
+                FontId::proportional(15.0),
+                Color32::from_rgb(255, 120, 120),
+            );
+        }
+        if let Some(at) = self.last_mine {
+            let a = 1.0 - at.elapsed().as_secs_f32() / 0.3;
+            if a > 0.0 {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(left, full.top()),
+                        Pos2::new(left + pf_w, full.bottom()),
+                    ),
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(255, 40, 40, (a * 50.0) as u8),
+                );
+            }
+        }
         let first = self.chart.notes.first().map_or(0.0, |n| n.start);
         let prog = ((t - first) / (self.end_time - first).max(1.0)).clamp(0.0, 1.0) as f32;
         painter.rect_filled(
@@ -943,7 +1412,7 @@ impl Play {
         painter.text(
             Pos2::new(lx, full.top() + 56.0),
             Align2::LEFT_TOP,
-            self.rules.name(),
+            format!("{}{}", self.rules.name(), rate_label(self.opts.rate)),
             FontId::proportional(13.0),
             Color32::DARK_GRAY,
         );
@@ -1014,10 +1483,14 @@ impl Play {
             ui.label(egui::RichText::new(r.grade()).size(64.0).strong());
             ui.label(egui::RichText::new(format!("{:.2}%", r.accuracy)).size(30.0));
             ui.label(
-                egui::RichText::new(match r.rules {
-                    Rules::Osu { .. } => r.rules.name(),
-                    Rules::Etterna { .. } => format!("{} · Wife3", r.rules.name()),
-                })
+                egui::RichText::new(format!(
+                    "{}{}",
+                    match r.rules {
+                        Rules::Osu { .. } => r.rules.name(),
+                        Rules::Etterna { .. } => format!("{} · Wife3", r.rules.name()),
+                    },
+                    rate_label(self.opts.rate)
+                ))
                 .weak(),
             );
             if r.quit {
@@ -1080,6 +1553,95 @@ impl Play {
                             ui.label(format!("{} OK · {} NG", r.holds.0, r.holds.1));
                             ui.end_row();
                         }
+                        ui.label("Manip");
+                        match r.manip {
+                            Some(Manip { score, pairs, .. }) => {
+                                let col = if score < 10.0 {
+                                    Color32::from_rgb(110, 225, 110)
+                                } else if score < 30.0 {
+                                    Color32::from_rgb(255, 215, 90)
+                                } else {
+                                    Color32::from_rgb(240, 70, 70)
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{score:.0} / 100"))
+                                        .color(col),
+                                )
+                                .on_hover_text(format!(
+                                    "From {pairs} pairs of notes in different columns 10-200 ms apart: the share of their notes you pressed together with a neighbour (less than a quarter of the gap apart, or in the wrong order). 0 = no manip, 100 = every note mashed together, like a trill played as chords."
+                                ));
+                            }
+                            None => {
+                                ui.label("–").on_hover_text(
+                                    "Not enough fast note pairs in this play to tell (20 needed)",
+                                );
+                            }
+                        }
+                        ui.end_row();
+                        if let Some(Manip {
+                            accuracy: Some(acc),
+                            best: Some(best),
+                            ..
+                        }) = r.manip
+                        {
+                            ui.label("Manip accuracy");
+                            let col = if acc >= 90.0 {
+                                Color32::from_rgb(110, 225, 110)
+                            } else if acc >= 70.0 {
+                                Color32::from_rgb(255, 215, 90)
+                            } else {
+                                Color32::from_rgb(240, 70, 70)
+                            };
+                            ui.label(egui::RichText::new(format!("{acc:.2}%")).color(col))
+                                .on_hover_text(format!(
+                                    "How well your mashed notes were judged. Pressed together, a pair is best hit exactly halfway between its two notes: missing the middle lowers this, and so does mashing notes so far apart that even the middle only gives a 100 or 50. 100% = every mash perfect. Best possible with every mash dead centre: {best:.2}%."
+                                ));
+                            ui.end_row();
+                        }
+                        if let Some(rs) = r.rush {
+                            ui.label("Too fast / slow");
+                            let v = rs.score();
+                            let col = if v.abs() < 5.0 {
+                                Color32::from_rgb(110, 225, 110)
+                            } else if v.abs() < 15.0 {
+                                Color32::from_rgb(255, 215, 90)
+                            } else {
+                                Color32::from_rgb(240, 70, 70)
+                            };
+                            ui.label(egui::RichText::new(format!("{v:+.1}")).color(col))
+                                .on_hover_text(format!(
+                                    "Hits worse than Great (osu!: 100 or 50), weighted by how dense the notes around them are. Early ones count as too fast (+), late ones as too slow (-).\nToo fast: +{:.1} ({} hits)\nToo slow: -{:.1} ({} hits)",
+                                    rs.fast, rs.fast_n, rs.slow, rs.slow_n
+                                ));
+                            ui.end_row();
+                        }
+                        let (ghost, presses) = r.vibro;
+                        if presses > 0 {
+                            ui.label("Vibro");
+                            let v = ghost as f64 / presses as f64 * 100.0;
+                            let col = if v < 5.0 {
+                                Color32::from_rgb(110, 225, 110)
+                            } else if v < 15.0 {
+                                Color32::from_rgb(255, 215, 90)
+                            } else {
+                                Color32::from_rgb(240, 70, 70)
+                            };
+                            ui.label(egui::RichText::new(format!("{v:.0} / 100")).color(col))
+                                .on_hover_text(format!(
+                                    "{ghost} of your {presses} key presses hit no note: spamming a key leaves these behind. 0 = every press hit a note."
+                                ));
+                            ui.end_row();
+                        }
+                        if r.mines.1 > 0 {
+                            ui.label("Mines");
+                            ui.label(format!("{} hit of {}", r.mines.0, r.mines.1))
+                                .on_hover_text(if r.rules.is_etterna() {
+                                    "Each mine hit costs 7 Wife3 points (a note is worth 2)"
+                                } else {
+                                    "osu! has no mines: counted, but accuracy and combo are unchanged"
+                                });
+                            ui.end_row();
+                        }
                         if let Some((old, new)) = r.new_offset {
                             ui.label("Audio offset");
                             ui.label(format!("{old:+.0} → {new:+.0} ms (auto)"))
@@ -1106,20 +1668,179 @@ impl Play {
 fn start_audio(
     path: &std::path::Path,
     volume: f32,
+    rate: f64,
+    pitch: bool,
 ) -> Result<(rodio::OutputStream, rodio::Sink), String> {
     let (stream, handle) =
         rodio::OutputStream::try_default().map_err(|e| format!("no audio output ({e})"))?;
     let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
-    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let source = rodio::Decoder::new(BufReader::new(file))
-        .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
+    let source = if (rate - 1.0).abs() > 1e-9 {
+        load_audio_rate(path, rate, pitch)?
+    } else {
+        load_audio(path)?
+    };
     sink.pause();
     sink.set_volume(volume);
     sink.append(source);
     Ok((stream, sink))
 }
 
+/// The song as a source the player can seek in (Space skips). rodio's Ogg
+/// Vorbis decoder can't seek, so .ogg files are decoded into memory first
+/// (a few seconds of decoding at most, ~40 MB for a 4-minute song); other
+/// formats stream from disk.
+fn load_audio(path: &std::path::Path) -> Result<Box<dyn rodio::Source<Item = i16> + Send>, String> {
+    use rodio::Source;
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let decoder = rodio::Decoder::new(BufReader::new(file))
+        .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
+    let ogg = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("oga"));
+    if !ogg {
+        return Ok(Box::new(decoder));
+    }
+    let (channels, rate) = (decoder.channels(), decoder.sample_rate());
+    let samples: Vec<i16> = decoder.collect();
+    Ok(Box::new(rodio::buffer::SamplesBuffer::new(
+        channels, rate, samples,
+    )))
+}
+
+/// The song at a rate, decoded into memory. Its timeline is in real time
+/// (a 120 s song at 1.2x lasts 100 s), like the chart loaded at that rate.
+/// `pitch`: play the samples faster (pitch goes up, like a record played faster);
+/// otherwise time-stretch them so the pitch stays (like DT).
+fn load_audio_rate(
+    path: &std::path::Path,
+    rate: f64,
+    pitch: bool,
+) -> Result<Box<dyn rodio::Source<Item = i16> + Send>, String> {
+    use rodio::Source;
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let decoder = rodio::Decoder::new(BufReader::new(file))
+        .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
+    let (channels, sr) = (decoder.channels(), decoder.sample_rate());
+    let samples: Vec<i16> = decoder.collect();
+    Ok(Box::new(if pitch {
+        rodio::buffer::SamplesBuffer::new(channels, (sr as f64 * rate).round() as u32, samples)
+    } else {
+        rodio::buffer::SamplesBuffer::new(
+            channels,
+            sr,
+            stretch(&samples, channels as usize, sr, rate),
+        )
+    }))
+}
+
+/// Time-stretch interleaved samples to play `rate` times as fast at the same
+/// pitch (WSOLA, the method SoundTouch and most rhythm games use): 46 ms
+/// windowed pieces of the song are laid down overlapping by half, each taken
+/// from within 10 ms of where it belongs, at the spot whose waveform best
+/// continues the previous piece.
+pub fn stretch(samples: &[i16], channels: usize, sr: u32, rate: f64) -> Vec<i16> {
+    let ch = channels.max(1);
+    let frames = samples.len() / ch;
+    let n = (((sr as f64 * 0.046) as usize).max(64)) & !1;
+    let hs = n / 2;
+    let tol = (sr as f64 * 0.010) as isize;
+    if frames < 2 * n {
+        return samples.to_vec();
+    }
+    let mono: Vec<f32> = (0..frames)
+        .map(|i| {
+            samples[i * ch..i * ch + ch]
+                .iter()
+                .map(|&x| x as f32)
+                .sum::<f32>()
+                / ch as f32
+        })
+        .collect();
+    // Periodic Hann: two of them half a window apart add up to exactly 1.
+    let win: Vec<f32> = (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos())
+        .collect();
+    let out_frames = (frames as f64 / rate) as usize;
+    let mut out = vec![0f32; (out_frames + n) * ch];
+    let last = (frames - n) as isize;
+    // Similarity of the piece at `cand` to the one at `target` (hs samples,
+    // every `step`th one), normalised by the candidate's energy.
+    let score = |target: usize, cand: usize, step: usize| -> f32 {
+        let (mut dot, mut e) = (0f32, 1e-3f32);
+        let mut j = 0;
+        while j < hs {
+            let b = mono[cand + j];
+            dot += mono[target + j] * b;
+            e += b * b;
+            j += step;
+        }
+        dot / e.sqrt()
+    };
+    let mut prev: isize = 0;
+    let mut k = 0usize;
+    loop {
+        let out_pos = k * hs;
+        if out_pos >= out_frames {
+            break;
+        }
+        let nominal = ((out_pos as f64 * rate) as isize).min(last);
+        let pos = if k == 0 {
+            0
+        } else {
+            let target = prev + hs as isize;
+            if target + hs as isize > frames as isize {
+                nominal
+            } else {
+                let (lo, hi) = ((nominal - tol).max(0), (nominal + tol).min(last));
+                let (mut best, mut best_s) = (nominal, f32::MIN);
+                let mut c = lo;
+                while c <= hi {
+                    let s = score(target as usize, c as usize, 4);
+                    if s > best_s {
+                        (best, best_s) = (c, s);
+                    }
+                    c += 4;
+                }
+                let (lo2, hi2) = ((best - 3).max(lo), (best + 3).min(hi));
+                for c in lo2..=hi2 {
+                    let s = score(target as usize, c as usize, 1);
+                    if s > best_s {
+                        (best, best_s) = (c, s);
+                    }
+                }
+                best
+            }
+        };
+        let p = pos as usize;
+        for i in 0..n {
+            if p + i >= frames || out_pos + i >= out_frames + n {
+                break;
+            }
+            // The very first piece starts at full volume rather than fading in.
+            let w = if k == 0 && i < hs { 1.0 } else { win[i] };
+            for c in 0..ch {
+                out[(out_pos + i) * ch + c] += samples[(p + i) * ch + c] as f32 * w;
+            }
+        }
+        prev = pos;
+        k += 1;
+    }
+    out.truncate(out_frames * ch);
+    out.into_iter()
+        .map(|x| x.round().clamp(-32768.0, 32767.0) as i16)
+        .collect()
+}
+
 // ------------------------------------------------------------ shared drawing
+
+/// " · 1.20x" at a rate, nothing at 1.0x.
+fn rate_label(rate: f64) -> String {
+    if (rate - 1.0).abs() > 1e-9 {
+        format!(" · {rate:.2}x")
+    } else {
+        String::new()
+    }
+}
 
 const FULL_UV: Rect = Rect {
     min: Pos2::ZERO,
@@ -1434,12 +2155,329 @@ pub fn demo_chart() -> Chart {
         set_id: -1,
         background: String::new(),
         bpm: (150.0, 150.0, 150.0),
+        specials: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use josu_core::sm::{Special, SpecialKind};
+
+    fn special_play(allow: bool) -> Play {
+        let mut chart = demo_chart();
+        chart.notes = vec![
+            crate::chart::Note {
+                col: 0,
+                start: 1000.0,
+                end: None,
+            },
+            crate::chart::Note {
+                col: 1,
+                start: 2000.0,
+                end: None,
+            },
+        ];
+        let sp = |kind, col, time| Special {
+            kind,
+            col,
+            time,
+            end: None,
+        };
+        chart.specials = vec![
+            sp(SpecialKind::Lift, 1, 2000.0),
+            sp(SpecialKind::Mine, 2, 3000.0),
+            sp(SpecialKind::Mine, 3, 3000.0),
+            sp(SpecialKind::Fake, 0, 1500.0),
+        ];
+        let opts = PlayOptions {
+            keys: [Key::D, Key::F, Key::J, Key::K],
+            scroll_ms: 450.0,
+            offset_ms: 0.0,
+            auto_offset: false,
+            volume: 0.0,
+            sv: true,
+            rules: Some(Rules::Etterna { judge: 4 }),
+            allow_special: allow,
+            rate: 1.0,
+            rate_pitch: false,
+        };
+        Play::new(chart, None, opts)
+    }
+
+    /// Seeking works for the audio file in JOSU_TEST_AUDIO (skipped when unset).
+    #[test]
+    fn audio_seeks() {
+        use rodio::Source;
+        let Some(path) = std::env::var_os("JOSU_TEST_AUDIO") else {
+            return;
+        };
+        let mut d = load_audio(std::path::Path::new(&path)).unwrap();
+        d.try_seek(Duration::from_secs(30)).expect("seek");
+        assert!(d.next().is_some());
+    }
+
+    #[test]
+    fn mines_and_lifts() {
+        let mut p = special_play(true);
+        p.press(0, 1000.0);
+        p.release(0, 1050.0);
+        // The lift ignores the press and is judged on release.
+        p.press(1, 2000.0);
+        assert_eq!(p.counts.iter().sum::<usize>(), 1);
+        p.release(1, 2003.0);
+        assert_eq!(p.counts[Judgement::Max as usize], 2);
+        // Holding column 2 into its mine sets it off; column 3's is avoided.
+        p.press(2, 2900.0);
+        p.tick(2960.0);
+        assert_eq!(p.mines_hit, 0, "a held key waits for the mine to arrive");
+        p.tick(3001.0);
+        p.tick(3200.0);
+        assert_eq!(p.mines_hit, 1);
+        assert!((p.wife - (4.0 + WIFE_MINE)).abs() < 1e-9);
+        // The fake is never judged.
+        p.tick(10_000.0);
+        assert_eq!(p.remaining, 0);
+        assert_eq!(p.counts[Judgement::Miss as usize], 0);
+    }
+
+    #[test]
+    fn rolls_need_taps() {
+        let mut chart = demo_chart();
+        chart.notes = vec![
+            crate::chart::Note {
+                col: 0,
+                start: 1000.0,
+                end: Some(3000.0),
+            },
+            crate::chart::Note {
+                col: 1,
+                start: 1000.0,
+                end: Some(3000.0),
+            },
+        ];
+        chart.specials = vec![
+            Special {
+                kind: SpecialKind::Roll,
+                col: 0,
+                time: 1000.0,
+                end: Some(3000.0),
+            },
+            Special {
+                kind: SpecialKind::Roll,
+                col: 1,
+                time: 1000.0,
+                end: Some(3000.0),
+            },
+        ];
+        let mut opts = special_play(true).opts;
+        opts.allow_special = true;
+        let mut p = Play::new(chart, None, opts);
+        p.press(0, 1000.0);
+        p.press(1, 1000.0);
+        p.release(0, 1050.0);
+        p.release(1, 1050.0);
+        // Column 0 keeps tapping; column 1 stops.
+        for k in 1..=5 {
+            let t = 1000.0 + 400.0 * k as f64;
+            p.press(0, t);
+            p.release(0, t + 30.0);
+            p.tick(t + 40.0);
+        }
+        p.tick(3100.0);
+        assert_eq!(p.holds, (1, 1));
+        assert_eq!(p.remaining, 0);
+    }
+
+    /// JOSU_TEST_AUDIO=<song> cargo test -p josu-app stretch_real_song -- --nocapture
+    #[test]
+    fn stretch_real_song() {
+        use rodio::Source;
+        let Some(p) = std::env::var_os("JOSU_TEST_AUDIO") else { return };
+        let p = std::path::PathBuf::from(p);
+        for pitch in [true, false] {
+            let t = std::time::Instant::now();
+            let src = load_audio_rate(&p, 1.3, pitch).unwrap();
+            let secs = src.total_duration().map(|d| d.as_secs_f64());
+            println!("pitch {pitch}: loaded in {:.2}s, length {secs:?}", t.elapsed().as_secs_f64());
+        }
+        let d = rodio::Decoder::new(std::io::BufReader::new(File::open(&p).unwrap())).unwrap();
+        let (ch, sr) = (d.channels() as usize, d.sample_rate() as f64);
+        let n = d.count();
+        println!("1.0x length {:.2}s", n as f64 / ch as f64 / sr);
+    }
+
+    #[test]
+    fn stretch_keeps_pitch_and_scales_length() {
+        let sr = 44_100u32;
+        // 2 s of a 441 Hz sine, stereo.
+        let samples: Vec<i16> = (0..sr as usize * 2)
+            .flat_map(|i| {
+                let v = (10_000.0
+                    * (2.0 * std::f64::consts::PI * 441.0 * i as f64 / sr as f64).sin())
+                    as i16;
+                [v, v]
+            })
+            .collect();
+        let crossings = |s: &[i16]| {
+            let m: Vec<i16> = s.iter().step_by(2).copied().collect();
+            m.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count() as f64
+                / (m.len() as f64 / sr as f64)
+        };
+        for rate in [0.8, 1.25, 1.5] {
+            let out = stretch(&samples, 2, sr, rate);
+            let want = (sr as f64 * 2.0 / rate) as usize * 2;
+            assert_eq!(out.len(), want, "length at {rate}");
+            // Same frequency: about 882 zero crossings a second.
+            let f = crossings(&out[2000..out.len() - 2000]);
+            assert!((f - 882.0).abs() < 15.0, "{rate}: {f} crossings/s");
+        }
+    }
+
+    #[test]
+    fn rush_score() {
+        use crate::chart::Note;
+        let osu = Rules::Osu { od: 8.0 }; // Great window 73 ms
+                                          // A slow part (1 note/s) then a dense one (10 notes/s).
+        let mut notes: Vec<Note> = (0..5)
+            .map(|k| Note {
+                col: 0,
+                start: 1000.0 * k as f64,
+                end: None,
+            })
+            .collect();
+        notes.extend((0..20).map(|k| Note {
+            col: k % 4,
+            start: 10_000.0 + 100.0 * k as f64,
+            end: None,
+        }));
+        let on_time: Vec<Option<f64>> = notes.iter().map(|n| Some(n.start)).collect();
+        let rs = rush(&notes, &on_time, osu).unwrap();
+        assert_eq!((rs.fast, rs.slow, rs.score()), (0.0, 0.0, 0.0));
+        // One 100 ms early hit in the slow part, one 100 ms late in the dense part:
+        // the late one weighs more, so the score comes out negative.
+        let mut p = on_time.clone();
+        p[2] = Some(notes[2].start - 100.0);
+        p[15] = Some(notes[15].start + 100.0);
+        let rs = rush(&notes, &p, osu).unwrap();
+        assert_eq!((rs.fast_n, rs.slow_n), (1, 1));
+        assert!(rs.slow > rs.fast && rs.score() < 0.0, "{rs:?}");
+        // Misses don't count.
+        let none: Vec<Option<f64>> = vec![None; notes.len()];
+        assert_eq!(rush(&notes, &none, osu), None);
+    }
+
+    #[test]
+    fn ghost_presses_count_as_vibro() {
+        let mut p = special_play(false);
+        p.press(0, 1000.0); // hits the note
+        p.release(0, 1010.0);
+        p.press(0, 1100.0); // nothing left in column 0
+        p.release(0, 1110.0);
+        p.press(1, 0.0); // far too early for the note at 2000
+        assert_eq!(p.ghost, 2);
+    }
+
+    #[test]
+    fn offset_weight_by_ur() {
+        assert_eq!(offset_weight(100.0), 1.0);
+        assert_eq!(offset_weight(150.0), 1.0);
+        assert!((offset_weight(375.0) - 0.5).abs() < 1e-9);
+        assert_eq!(offset_weight(759.1), 0.0);
+    }
+
+    #[test]
+    fn manip_score() {
+        use crate::chart::Note;
+        let osu = Rules::Osu { od: 8.0 };
+        // A 1/4 trill at 100 ms per note between columns 0 and 1.
+        let notes: Vec<Note> = (0..41)
+            .map(|k| Note {
+                col: k % 2,
+                start: 1000.0 + 100.0 * k as f64,
+                end: None,
+            })
+            .collect();
+        // Played on time: no manip, so no manip accuracy.
+        let clean: Vec<Option<f64>> = notes.iter().map(|n| Some(n.start + 5.0)).collect();
+        let m = manip(&notes, &clean, osu).unwrap();
+        assert_eq!((m.score, m.pairs, m.accuracy), (0.0, 40, None));
+        // Mashed as chords, dead centre: every other 100 ms pair pressed at
+        // once 50 ms from both notes (a 200 at OD 8 at best).
+        let mashed: Vec<Option<f64>> = notes
+            .iter()
+            .enumerate()
+            .map(|(k, n)| Some(n.start - (k % 2) as f64 * 100.0 + 50.0))
+            .collect();
+        let m = manip(&notes, &mashed, osu).unwrap();
+        // All but the last note are in a squeezed pair.
+        assert!((m.score - 40.0 / 41.0 * 100.0).abs() < 1e-9, "{}", m.score);
+        let two_hundred = 200.0 / 300.0 * 100.0;
+        assert!((m.accuracy.unwrap() - two_hundred).abs() < 1e-9);
+        assert_eq!(m.accuracy, m.best); // centred: as good as mashing gets
+                                        // Same mash 30 ms late: off the middle, worse than the best.
+        let late: Vec<Option<f64>> = mashed.iter().map(|p| p.map(|t| t + 30.0)).collect();
+        let m = manip(&notes, &late, osu).unwrap();
+        assert!(m.accuracy.unwrap() < m.best.unwrap());
+        // A tight 20 ms trill mashed in the middle is still all 300s.
+        let fast: Vec<Note> = (0..41)
+            .map(|k| Note {
+                col: k % 2,
+                start: 1000.0 + 20.0 * k as f64,
+                end: None,
+            })
+            .collect();
+        let fast_mash: Vec<Option<f64>> = fast
+            .iter()
+            .enumerate()
+            .map(|(k, n)| Some(n.start - (k % 2) as f64 * 20.0 + 10.0))
+            .collect();
+        let m = manip(&fast, &fast_mash, osu).unwrap();
+        assert_eq!(m.accuracy, Some(100.0));
+        // One mashed pair in the whole trill: 2 of 41 notes.
+        let mut one = clean.clone();
+        one[11] = one[10];
+        let m = manip(&notes, &one, osu).unwrap();
+        assert!((m.score - 2.0 / 41.0 * 100.0).abs() < 1e-9, "{}", m.score);
+        // Etterna: Wife3 per note.
+        let m = manip(&notes, &mashed, Rules::Etterna { judge: 4 }).unwrap();
+        let w = wife3(50.0, 1.0) / 2.0 * 100.0;
+        assert!((m.accuracy.unwrap() - w).abs() < 1e-9);
+        // Too few pairs: no score.
+        assert_eq!(manip(&notes[..10], &clean[..10], osu), None);
+    }
+
+    #[test]
+    fn skip_stops_before_mines() {
+        let mut chart = demo_chart();
+        chart.notes = vec![crate::chart::Note {
+            col: 0,
+            start: 30_000.0,
+            end: None,
+        }];
+        chart.specials = vec![Special {
+            kind: SpecialKind::Mine,
+            col: 2,
+            time: 12_000.0,
+            end: None,
+        }];
+        let mut opts = special_play(true).opts;
+        opts.allow_special = true;
+        let p = Play::new(chart.clone(), None, opts.clone());
+        assert_eq!(p.skip_target(), Some(12_000.0 - SKIP_LEAD_MS));
+        opts.allow_special = false; // no mines: skip to the note
+        let p = Play::new(chart, None, opts);
+        assert_eq!(p.skip_target(), Some(30_000.0 - SKIP_LEAD_MS));
+    }
+
+    #[test]
+    fn specials_off_plays_as_before() {
+        let mut p = special_play(false);
+        p.press(1, 2000.0); // the lift is a plain tap
+        assert_eq!(p.counts[Judgement::Max as usize], 1);
+        p.press(2, 3000.0);
+        assert_eq!(p.mines_hit, 0);
+    }
 
     #[test]
     fn wife3_curve() {

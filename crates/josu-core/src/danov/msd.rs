@@ -62,6 +62,11 @@ fn f32_to_py(v: f32) -> f64 {
 
 /// MSD at rate 1.0, or None like `minacalc_bridge.calc` returns on failure.
 pub fn calc(text_replace: &str) -> Option<Msd> {
+    calc_rate(text_replace, 1.0)
+}
+
+/// MSD at a music rate (MinaCalc's own rate handling, as in Etterna).
+pub fn calc_rate(text_replace: &str, rate: f32) -> Option<Msd> {
     let mut keycount = 0i64;
     let (mut in_diff, mut in_hits) = (false, false);
     let mut hits: Vec<(i64, i64)> = Vec::new();
@@ -130,7 +135,7 @@ pub fn calc(text_replace: &str) -> Option<Msd> {
             *c = Calc::new().ok();
         }
         let calc = c.as_ref()?;
-        let mut s = calc.calc_at_rate(&notes, 1.0, goal, keys, mode).ok()?;
+        let mut s = calc.calc_at_rate(&notes, rate, goal, keys, mode).ok()?;
         // MinaCalc skips a file outright (all zeros) when any half-second holds
         // more than 50 rows, e.g. a 7 ms roll. Merge rows that close together into
         // chords, with the smallest window that gets it accepted; ordinary
@@ -140,7 +145,7 @@ pub fn calc(text_replace: &str) -> Option<Msd> {
         if s.overall == 0.0 && span >= 5.0 {
             for ms in [8.0f32, 10.0, 12.0, 15.0, 20.0, 25.0] {
                 let merged = merge_close_rows(&notes, ms / 1000.0);
-                if let Ok(m) = calc.calc_at_rate(&merged, 1.0, goal, keys, mode) {
+                if let Ok(m) = calc.calc_at_rate(&merged, rate, goal, keys, mode) {
                     if m.overall > 0.0 {
                         s = m;
                         break;
