@@ -6,6 +6,7 @@ mod chart;
 mod live;
 mod play;
 mod realm;
+mod skills;
 mod skin;
 
 use std::collections::HashMap;
@@ -51,6 +52,16 @@ struct Settings {
     /// Hide filler difficulties packs ship so they show in the song list
     /// ("delete this", a handful of notes over the whole audio).
     hide_fillers: bool,
+    /// Library: only maps whose share of long notes (%) is in this range.
+    ln_min: f64,
+    ln_max: f64,
+    /// Skills: a map counts as an LN map from this share of long notes (%).
+    ln_skill_min: f64,
+    /// Library: only maps whose share of notes off the main scroll speed (%)
+    /// is in this range; Skills: an SV map from this share.
+    sv_min: f64,
+    sv_max: f64,
+    sv_skill_min: f64,
     /// Player key per column (egui key names).
     play_keys: [String; 4],
     /// Ms a note takes to fall from the top to the hit line.
@@ -89,6 +100,12 @@ impl Default for Settings {
             rate_on_start: true,
             rate_pitch: false,
             hide_fillers: true,
+            ln_min: 0.0,
+            ln_max: 100.0,
+            ln_skill_min: 40.0,
+            sv_min: 0.0,
+            sv_max: 100.0,
+            sv_skill_min: 20.0,
             play_keys: ["D", "F", "J", "K"].map(String::from),
             scroll_ms: 450.0,
             offset_ms: 0.0,
@@ -223,6 +240,7 @@ struct Job {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Library,
+    Skills,
     Skin,
     Settings,
 }
@@ -238,6 +256,8 @@ enum SortKey {
     Role,
     Skill,
     Keys,
+    Ln,
+    Sv,
     Game,
     Artist,
     Title,
@@ -424,6 +444,19 @@ struct App {
     /// Ratings at rates already worked out, by (map, rate in hundredths).
     rate_cache: HashMap<(PathBuf, i64), josu_core::rate::RateInfo>,
     rate_job: Option<((PathBuf, i64), mpsc::Receiver<josu_core::rate::RateInfo>)>,
+    /// Your plays, your skills from them, and the Skills tab's choices.
+    scores: Vec<skills::Score>,
+    profile: skills::Profile,
+    score_tx: mpsc::Sender<skills::Score>,
+    score_rx: mpsc::Receiver<skills::Score>,
+    skill_pick: Option<usize>,
+    goal: skills::Goal,
+    suggest_rates: bool,
+    hide_played: bool,
+    suggest_seed: u64,
+    /// Your level when there are no plays yet (MSD; LN in stars).
+    start_level: f64,
+    start_ln: f64,
 }
 
 fn install_fonts(ctx: &egui::Context) {
@@ -473,6 +506,7 @@ impl App {
             }
             None => (Settings::detect(), true),
         };
+        let score_chan = mpsc::channel();
         let mut app = App {
             tab: if first_run {
                 Tab::Settings
@@ -514,12 +548,33 @@ impl App {
             textures: skin::Textures::default(),
             binding: None,
             skin_msg: String::new(),
+            scores: Vec::new(),
+            profile: skills::Profile::default(),
+            score_tx: score_chan.0,
+            score_rx: score_chan.1,
+            skill_pick: None,
+            goal: skills::Goal::Train,
+            suggest_rates: true,
+            hide_played: false,
+            suggest_seed: 1,
+            start_level: 15.0,
+            start_ln: 3.0,
             rates_open: false,
             rate_pick: None,
             rate: 1.0,
             rate_cache: HashMap::new(),
             rate_job: None,
         };
+        let scores_file = skills::scores_file(&data_dir());
+        app.scores = skills::load(&scores_file);
+        if skills::backfill(&mut app.scores) {
+            let _ = skills::save_all(&scores_file, &app.scores);
+        }
+        app.profile = skills::Profile::from_scores(
+            &app.scores,
+            app.settings.ln_skill_min,
+            app.settings.sv_skill_min,
+        );
         app.skin = load_skin(&app.settings.skin);
         // `josu-app --demo` opens straight into the skin test chart.
         // `josu-app --play <map.osu>` opens straight into that map.
@@ -637,6 +692,14 @@ impl App {
             if self.settings.hide_fillers && is_filler(r) {
                 continue;
             }
+            let ln = r.map.ln_ratio() as f64 * 100.0;
+            if ln < self.settings.ln_min - 1e-9 || ln > self.settings.ln_max + 1e-9 {
+                continue;
+            }
+            let sv = r.map.sv.unwrap_or(0.0) as f64 * 100.0;
+            if sv < self.settings.sv_min - 1e-9 || sv > self.settings.sv_max + 1e-9 {
+                continue;
+            }
             if !matches(&self.dan_filter, d.reform.as_deref()) {
                 continue;
             }
@@ -701,6 +764,8 @@ impl App {
                 SortKey::Role => d.and_then(|d| d.primary_role.as_deref()).and_then(text),
                 SortKey::Skill => d.and_then(top_skill).as_deref().and_then(text),
                 SortKey::Keys => Some(SortVal::Num(m.keys as f64)),
+                SortKey::Ln => Some(SortVal::Num(m.ln_ratio() as f64)),
+                SortKey::Sv => m.sv.map(|v| SortVal::Num(v as f64)),
                 SortKey::Game => text(game_of(m)),
                 SortKey::Artist => text(&m.artist),
                 SortKey::Title => text(&m.title),
@@ -806,6 +871,32 @@ impl App {
                 &mut self.game_filter,
                 &self.game_counts,
             );
+            ui.label("LN %").on_hover_text(
+                "Only maps whose share of long notes is in this range (0-100 = all maps)",
+            );
+            let (mut lo, mut hi) = (self.settings.ln_min, self.settings.ln_max);
+            let a = ui.add(egui::DragValue::new(&mut lo).range(0.0..=100.0).speed(1.0).suffix("%"));
+            ui.label("–");
+            let b = ui.add(egui::DragValue::new(&mut hi).range(0.0..=100.0).speed(1.0).suffix("%"));
+            if a.changed() || b.changed() {
+                self.settings.ln_min = lo.min(hi);
+                self.settings.ln_max = hi.max(lo);
+                let _ = self.settings.save();
+                changed = true;
+            }
+            ui.label("SV %").on_hover_text(
+                "Only maps whose share of notes scrolling more than 10% faster or slower than the map's main speed (BPM changes x SV) is in this range",
+            );
+            let (mut lo, mut hi) = (self.settings.sv_min, self.settings.sv_max);
+            let a = ui.add(egui::DragValue::new(&mut lo).range(0.0..=100.0).speed(1.0).suffix("%"));
+            ui.label("–");
+            let b = ui.add(egui::DragValue::new(&mut hi).range(0.0..=100.0).speed(1.0).suffix("%"));
+            if a.changed() || b.changed() {
+                self.settings.sv_min = lo.min(hi);
+                self.settings.sv_max = hi.max(lo);
+                let _ = self.settings.save();
+                changed = true;
+            }
             if changed {
                 self.view_dirty = true;
             }
@@ -1084,6 +1175,8 @@ e.g. the \"delete this\" entries map packs include",
             .column(Column::initial(70.0)) // role
             .column(Column::initial(90.0)) // top MSD skillset
             .column(Column::initial(40.0)) // keys
+            .column(Column::initial(50.0)) // LN %
+            .column(Column::initial(50.0)) // SV %
             .column(Column::initial(60.0)) // game
             .column(Column::initial(170.0).clip(true)) // artist
             .column(Column::initial(240.0).clip(true)) // title
@@ -1137,6 +1230,8 @@ e.g. the \"delete this\" entries map packs include",
             sortable(&mut h, SortKey::Role, "Role");
             sortable(&mut h, SortKey::Skill, "Skill");
             sortable(&mut h, SortKey::Keys, "Keys");
+            sortable(&mut h, SortKey::Ln, "LN");
+            sortable(&mut h, SortKey::Sv, "SV");
             sortable(&mut h, SortKey::Game, "Game");
             sortable(&mut h, SortKey::Artist, "Artist");
             sortable(&mut h, SortKey::Title, "Title");
@@ -1200,6 +1295,17 @@ e.g. the \"delete this\" entries map packs include",
                 });
                 row.col(|ui| {
                     ui.label(format!("{}K", r.map.keys));
+                });
+                row.col(|ui| {
+                    ui.label(format!("{:.0}%", r.map.ln_ratio() * 100.0))
+                        .on_hover_text("Share of the notes that are long notes");
+                });
+                row.col(|ui| {
+                    match r.map.sv {
+                        Some(v) => ui.label(format!("{:.0}%", v * 100.0)),
+                        None => ui.label("–"),
+                    }
+                    .on_hover_text("Share of the notes scrolling more than 10% faster or slower than the map's main speed (BPM changes x SV)");
                 });
                 row.col(|ui| {
                     ui.label(game_of(&r.map));
@@ -1823,6 +1929,330 @@ e.g. the \"delete this\" entries map packs include",
         }
     }
 
+    /// Your skill per skillset from your plays, and maps to play next.
+    fn skills_ui(&mut self, ui: &mut egui::Ui) {
+        let p = self.profile.clone();
+        let names = [
+            "Stream",
+            "Jumpstream",
+            "Handstream",
+            "Stamina",
+            "Jackspeed",
+            "Chordjack",
+            "Technical",
+            "Manip",
+            "LN",
+            "SV",
+        ];
+        ui.heading("Your skills");
+        if p.counted == 0 {
+            ui.label("No plays yet. Finish some maps (any rules, any rate) and your skills show up here.");
+            ui.weak("Each finished play is rated the way Etterna rates scores: MinaCalc on the map at the rate you played, at your Wife3 J4 accuracy. Your best play on each map counts.");
+        } else {
+            ui.label(format!(
+                "Overall {:.2}  ·  from {} plays{}",
+                p.overall,
+                p.counted,
+                if p.manip_skipped > 0 {
+                    format!(
+                        " ({} left out for a manip score of {:.0}+)",
+                        p.manip_skipped,
+                        skills::MANIP_LIMIT
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        ui.add_space(6.0);
+        let top = p.skills.iter().cloned().fold(1.0, f64::max);
+        let weakest = p.weakest();
+        egui::Grid::new("skills_grid")
+            .num_columns(4)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                for k in 0..7 {
+                    let v = p.skills[k];
+                    let name = egui::RichText::new(names[k]);
+                    ui.label(if p.counted > 0 && k == weakest {
+                        name.strong().color(egui::Color32::from_rgb(255, 215, 90))
+                    } else {
+                        name
+                    });
+                    ui.add(
+                        egui::ProgressBar::new((v / top) as f32)
+                            .desired_width(260.0)
+                            .text(if v > 0.0 { format!("{v:.2}") } else { "–".into() }),
+                    );
+                    ui.label(if p.counted > 0 && k == weakest {
+                        egui::RichText::new("weakest").weak()
+                    } else {
+                        egui::RichText::new("")
+                    });
+                    ui.label("");
+                    ui.end_row();
+                }
+                // Manip, a skill of its own.
+                ui.label(egui::RichText::new("Manip").italics());
+                let m = p.manip;
+                ui.add(
+                    egui::ProgressBar::new((m / top).min(1.0) as f32)
+                        .desired_width(260.0)
+                        .text(if m > 0.0 { format!("{m:.2}") } else { "–".into() }),
+                )
+                .on_hover_text(format!(
+                    "From {} plays with a manip score of {:.0}+, rated like the others: mash a harder map more cleanly (pairs hit in the middle) and this goes up. These plays don't count toward the skillsets above.",
+                    p.manip_plays,
+                    skills::MANIP_LIMIT
+                ));
+                ui.label(match p.manip_acc {
+                    Some(a) => format!("manip accuracy {a:.1}%"),
+                    None => String::new(),
+                });
+                ui.label("");
+                ui.end_row();
+                // LN, also a skill of its own.
+                ui.label(egui::RichText::new("LN").italics());
+                let l = p.ln;
+                ui.add(
+                    egui::ProgressBar::new((l / 10.0).min(1.0) as f32)
+                        .desired_width(260.0)
+                        .text(if l > 0.0 { format!("{l:.2}★") } else { "–".into() }),
+                )
+                .on_hover_text(format!(
+                    "In osu! stars (lazer's star rating is spot on for LN maps; Etterna's calculator badly underrates them): the average star rating, at the rate you played, of your best {} maps with at least {:.0}% long notes played with {:.0}%+ Wife3 J4, once you have {} such plays ({} so far). They count toward the skillsets above too.",
+                    skills::LN_TOP, self.settings.ln_skill_min, skills::LN_WIFE, skills::LN_MIN_PLAYS, p.ln_plays
+                ));
+                let mut t = self.settings.ln_skill_min;
+                ui.horizontal(|ui| {
+                    ui.label("LN map from");
+                    if ui
+                        .add(egui::DragValue::new(&mut t).range(1.0..=100.0).speed(1.0).suffix("% LN"))
+                        .changed()
+                    {
+                        self.settings.ln_skill_min = t;
+                        let _ = self.settings.save();
+                    }
+                });
+                ui.label("");
+                ui.end_row();
+            });
+        // SV, a skill of its own as well.
+        egui::Grid::new("sv_grid")
+            .num_columns(4)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("SV").italics());
+                let v = p.sv;
+                ui.add(
+                    egui::ProgressBar::new((v / top).min(1.0) as f32)
+                        .desired_width(260.0)
+                        .text(if v > 0.0 { format!("{v:.2}") } else { "–".into() }),
+                )
+                .on_hover_text(format!(
+                    "Rated like the skillsets, from your {} plays on maps where at least {:.0}% of the notes scroll more than 10% off the main speed (BPM changes x SV), played with the map's SV on. Readability is a skill of its own: compare this with your skillsets to see how much SV costs you.",
+                    p.sv_plays, self.settings.sv_skill_min
+                ));
+                let mut t = self.settings.sv_skill_min;
+                ui.horizontal(|ui| {
+                    ui.label("SV map from");
+                    if ui
+                        .add(egui::DragValue::new(&mut t).range(1.0..=100.0).speed(1.0).suffix("% SV"))
+                        .changed()
+                    {
+                        self.settings.sv_skill_min = t;
+                        let _ = self.settings.save();
+                    }
+                });
+                ui.label("");
+                ui.end_row();
+            });
+        if (self.settings.ln_skill_min - p.ln_min).abs() > 1e-9
+            || (self.settings.sv_skill_min - p.sv_min).abs() > 1e-9
+        {
+            self.profile = skills::Profile::from_scores(
+                &self.scores,
+                self.settings.ln_skill_min,
+                self.settings.sv_skill_min,
+            );
+        }
+
+        ui.add_space(14.0);
+        ui.heading("What to play");
+        ui.horizontal(|ui| {
+            for g in skills::Goal::ALL {
+                if ui
+                    .selectable_label(self.goal == g, g.name())
+                    .on_hover_text(g.help())
+                    .clicked()
+                {
+                    self.goal = g;
+                }
+            }
+        });
+        let default_k = weakest;
+        let mut k = self.skill_pick.unwrap_or(default_k);
+        ui.horizontal(|ui| {
+            ui.label("Skillset");
+            egui::ComboBox::from_id_salt("skill_pick")
+                .selected_text(names[k])
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        ui.selectable_value(&mut k, i, *n);
+                    }
+                });
+            if k != self.skill_pick.unwrap_or(default_k) {
+                self.skill_pick = Some(k);
+            }
+            let rating = if p.rating(k) > 0.0 {
+                p.rating(k)
+            } else if k == skills::LN {
+                ui.label("Your LN level (★)").on_hover_text(format!(
+                    "Set by hand until you have {} plays on LN maps with {:.0}%+ Wife3 J4 ({} so far)",
+                    skills::LN_MIN_PLAYS,
+                    skills::LN_WIFE,
+                    p.ln_plays
+                ));
+                ui.add(
+                    egui::DragValue::new(&mut self.start_ln)
+                        .range(0.5..=12.0)
+                        .speed(0.05),
+                );
+                self.start_ln
+            } else {
+                ui.label("Your level (MSD)");
+                ui.add(
+                    egui::DragValue::new(&mut self.start_level)
+                        .range(1.0..=45.0)
+                        .speed(0.1),
+                );
+                self.start_level
+            };
+            if k == skills::LN {
+                let (lo, hi) = self.goal.range_stars(rating);
+                ui.weak(format!("{lo:.2}–{hi:.2}★"));
+            } else {
+                let (lo, hi) = self.goal.range(rating);
+                ui.weak(format!("MSD {lo:.1}–{hi:.1}"));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.suggest_rates, "Use rates")
+                .on_hover_text("Also offer maps at 0.8x-1.5x when that brings them into range (MSD at a rate is estimated here; Rates… shows the exact value)");
+            ui.checkbox(&mut self.hide_played, "Hide maps I've played");
+            if ui.button("🔀 Other maps").clicked() {
+                self.suggest_seed = self.suggest_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+        });
+        if k == skills::LN {
+            ui.weak(format!(
+                "Maps with at least {:.0}% long notes, by osu! star rating. Dan shows DanOverlay's LN Course dan where the map has one.",
+                self.settings.ln_skill_min
+            ));
+        }
+        if k == skills::SV {
+            ui.weak(format!(
+                "Maps where at least {:.0}% of the notes scroll more than 10% off the main speed, by overall MSD (which ignores SV, so they play harder than their MSD). Keep \"Follow SV\" on in Skin & play or the SV won't show.",
+                self.settings.sv_skill_min
+            ));
+        }
+        if k == skills::MANIP {
+            ui.weak("Mashable maps (mainly stream, jumpstream, handstream or technical) by overall MSD. Mash on purpose and aim for the middle of each pair: the results' Manip accuracy shows how well.");
+        }
+        ui.add_space(6.0);
+        if self.rated.is_empty() {
+            ui.label("Rate your library first (Library tab).");
+            return;
+        }
+        let (lo, hi) = if k == skills::LN {
+            let r = if p.ln > 0.0 { p.ln } else { self.start_ln };
+            self.goal.range_stars(r)
+        } else {
+            let r = if p.rating(k) > 0.0 {
+                p.rating(k)
+            } else {
+                self.start_level
+            };
+            self.goal.range(r)
+        };
+        let hide_fillers = self.settings.hide_fillers;
+        let keep = move |r: &Rated| !(hide_fillers && is_filler(r));
+        let skip: std::collections::HashSet<PathBuf> = if self.hide_played {
+            self.scores.iter().map(|s| s.path.clone()).collect()
+        } else {
+            Default::default()
+        };
+        let list = skills::suggest(
+            &self.rated,
+            k,
+            lo,
+            hi,
+            self.suggest_rates,
+            &skip,
+            self.suggest_seed,
+            20,
+            self.settings.ln_skill_min / 100.0,
+            self.settings.sv_skill_min / 100.0,
+            &keep,
+        );
+        if list.is_empty() {
+            ui.label("No maps in your library fit. Try Use rates, another skillset, or rate more folders.");
+            return;
+        }
+        let mut play_at: Option<(PathBuf, f64)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("suggest_grid")
+                .num_columns(5)
+                .striped(true)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    ui.strong(names[k]);
+                    ui.strong("Rate");
+                    ui.strong("Dan");
+                    ui.strong("Map");
+                    ui.end_row();
+                    for s in &list {
+                        let r = &self.rated[s.idx];
+                        if ui.button("▶ Play").clicked() {
+                            play_at = Some((r.map.path.clone(), s.rate));
+                        }
+                        let at_rate = (s.rate - 1.0).abs() > 1e-9;
+                        let star = if k == skills::LN { "★" } else { "" };
+                        ui.label(if at_rate {
+                            format!("≈{:.2}{star}", s.msd)
+                        } else {
+                            format!("{:.2}{star}", s.msd)
+                        });
+                        ui.label(format!("{:.2}x", s.rate));
+                        let dan = r
+                            .result
+                            .as_ref()
+                            .ok()
+                            .and_then(|d| {
+                                // LN: DanOverlay's LN Course dan where there is one.
+                                let ln = d.ln_course.clone().filter(|_| k == skills::LN);
+                                ln.or_else(|| d.reform.clone())
+                            })
+                            .unwrap_or_default();
+                        ui.label(if at_rate {
+                            format!("{dan} (1.0x)")
+                        } else {
+                            dan
+                        });
+                        ui.label(format!(
+                            "{} - {} [{}]",
+                            r.map.artist, r.map.title, r.map.version
+                        ));
+                        ui.end_row();
+                    }
+                });
+        });
+        if let Some((path, rate)) = play_at {
+            self.start_play_at(&path, rate);
+        }
+    }
+
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if !self.settings_msg.is_empty() {
@@ -1967,6 +2397,18 @@ e.g. the \"delete this\" entries map packs include",
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        let mut new_scores = false;
+        while let Ok(s) = self.score_rx.try_recv() {
+            self.scores.push(s);
+            new_scores = true;
+        }
+        if new_scores {
+            self.profile = skills::Profile::from_scores(
+                &self.scores,
+                self.settings.ln_skill_min,
+                self.settings.sv_skill_min,
+            );
+        }
         self.push_live();
         if self.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1979,6 +2421,44 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     if let Some(p) = self.play.as_mut() {
                         outcome = p.ui(ui, &self.skin, &self.textures);
+                        // Save the play to your scores once its results show.
+                        if let Some(r) = p.results.as_ref().filter(|r| !r.quit) {
+                            if !p.saved && !p.chart.path.as_os_str().is_empty() {
+                                p.saved = true;
+                                let secs = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs());
+                                let mut score = skills::Score {
+                                    time: secs,
+                                    path: p.chart.path.clone(),
+                                    artist: p.chart.artist.clone(),
+                                    title: p.chart.title.clone(),
+                                    version: p.chart.version.clone(),
+                                    rate: p.rate(),
+                                    rules: r.rules.name(),
+                                    accuracy: r.accuracy,
+                                    wife: r.wife_j4,
+                                    manip: r.manip.map(|m| m.score),
+                                    manip_acc: r.manip_acc_j4,
+                                    ln: Some(p.chart.ln_share()),
+                                    stars: None,
+                                    sv: None,
+                                    sv_on: Some(p.follows_sv()),
+                                    ssr: None,
+                                };
+                                let tx = self.score_tx.clone();
+                                let file = skills::scores_file(&data_dir());
+                                std::thread::spawn(move || {
+                                    score.ssr = skills::ssr(&score.path, score.rate, score.wife);
+                                    score.stars = skills::stars(&score.path, score.rate);
+                                    score.sv = josu_core::osu::read(&score.path)
+                                        .and_then(|m| m.sv)
+                                        .map(f64::from);
+                                    let _ = skills::append(&file, &score);
+                                    let _ = tx.send(score);
+                                });
+                            }
+                        }
                         // Save an automatic offset change as soon as the results show.
                         if let Some((_, new)) = p.results.as_ref().and_then(|r| r.new_offset) {
                             if self.settings.offset_ms != new {
@@ -2013,6 +2493,7 @@ impl eframe::App for App {
                 ui.heading("josu");
                 ui.add_space(12.0);
                 ui.selectable_value(&mut self.tab, Tab::Library, "Library");
+                ui.selectable_value(&mut self.tab, Tab::Skills, "Skills");
                 ui.selectable_value(&mut self.tab, Tab::Skin, "Skin & play");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
             });
@@ -2020,6 +2501,7 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Library => self.library_ui(ui),
+            Tab::Skills => self.skills_ui(ui),
             Tab::Skin => self.skin_ui(ui),
             Tab::Settings => self.settings_ui(ui),
         });

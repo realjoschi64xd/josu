@@ -67,6 +67,16 @@ pub fn calc(text_replace: &str) -> Option<Msd> {
 
 /// MSD at a music rate (MinaCalc's own rate handling, as in Etterna).
 pub fn calc_rate(text_replace: &str, rate: f32) -> Option<Msd> {
+    let (goal, mode) = settings();
+    calc_with(text_replace, rate, goal, mode)
+}
+
+/// Etterna's score rating (SSR) for a score of `wife` (0-1, Wife3 J4) at `rate`.
+pub fn calc_ssr(text_replace: &str, rate: f32, wife: f32) -> Option<Msd> {
+    calc_with(text_replace, rate, wife.clamp(0.0, 0.99999), CalcMode::Ssr)
+}
+
+fn calc_with(text_replace: &str, rate: f32, goal: f32, mode: CalcMode) -> Option<Msd> {
     let mut keycount = 0i64;
     let (mut in_diff, mut in_hits) = (false, false);
     let mut hits: Vec<(i64, i64)> = Vec::new();
@@ -128,7 +138,6 @@ pub fn calc_rate(text_replace: &str, rate: f32) -> Option<Msd> {
         5 | 6 => 6,
         _ => 7,
     };
-    let (goal, mode) = settings();
     CALC.with(|c| {
         let mut c = c.borrow_mut();
         if c.is_none() {

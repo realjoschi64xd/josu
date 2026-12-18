@@ -128,6 +128,12 @@ fn scroll_curve(points: &mut [(f64, f64, bool)], end: f64) -> Vec<Seg> {
 }
 
 impl Chart {
+    /// Share of the notes that are long notes (0-1).
+    pub fn ln_share(&self) -> f64 {
+        let n = self.notes.len().max(1) as f64;
+        self.notes.iter().filter(|x| x.end.is_some()).count() as f64 / n
+    }
+
     /// The chart sped up to `rate` (1.2 = 20 % faster): every time divided by
     /// the rate, so it plays at that speed in real milliseconds.
     pub fn load_rate(path: &Path, rate: f64) -> Result<Chart, String> {

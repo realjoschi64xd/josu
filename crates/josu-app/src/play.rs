@@ -110,14 +110,26 @@ impl Rules {
     fn windows(self) -> [f64; 6] {
         match self {
             Rules::Osu { od } => {
+                // osu!lazer's mania windows: each at OD 0 / 5 / 10, straight
+                // lines between, then rounded down to a whole ms plus 0.5
+                // (what lazer shows: ±34.5 for Great at OD 10). Unlike
+                // stable, the MAX window shrinks with OD too.
                 let od = od.clamp(0.0, 10.0);
+                let range = |lo: f64, mid: f64, hi: f64| {
+                    let v = if od > 5.0 {
+                        mid + (hi - mid) * (od - 5.0) / 5.0
+                    } else {
+                        mid - (mid - lo) * (5.0 - od) / 5.0
+                    };
+                    v.floor() + 0.5
+                };
                 [
-                    16.0,
-                    64.0 - 3.0 * od,
-                    97.0 - 3.0 * od,
-                    127.0 - 3.0 * od,
-                    151.0 - 3.0 * od,
-                    188.0 - 3.0 * od,
+                    range(22.4, 19.4, 13.9),
+                    range(64.0, 49.0, 34.0),
+                    range(97.0, 82.0, 67.0),
+                    range(127.0, 112.0, 97.0),
+                    range(151.0, 136.0, 121.0),
+                    range(188.0, 173.0, 158.0),
                 ]
             }
             Rules::Etterna { judge } => {
@@ -260,6 +272,11 @@ pub struct Results {
     pub rush: Option<Rush>,
     /// Key presses that hit no note, and all key presses.
     pub vibro: (usize, usize),
+    /// Wife3 % at J4, whatever the rules (for your skill ratings).
+    pub wife_j4: f64,
+    /// Manip accuracy judged at Etterna J4 whatever the rules, so lenient
+    /// rules (osu! OD 1) don't flatter it in your skills.
+    pub manip_acc_j4: Option<f64>,
 }
 
 /// Notes closer together than this are a chord, meant to be hit together.
@@ -469,6 +486,11 @@ pub struct Play {
     /// Wife3 points so far and the most that could have been scored.
     wife: f64,
     wife_max: f64,
+    /// Wife3 at J4 whatever the rules, for your skill ratings.
+    wife4: f64,
+    wife4_max: f64,
+    /// The play has been saved to your scores.
+    pub saved: bool,
     holds: (usize, usize),
     /// With "Allow special": mines per column as (time, hit), the next
     /// unresolved one per column, mines hit; fakes (drawn, never judged); and
@@ -594,6 +616,9 @@ impl Play {
             last: None,
             wife: 0.0,
             wife_max: 0.0,
+            wife4: 0.0,
+            wife4_max: 0.0,
+            saved: false,
             holds: (0, 0),
             clock_origin: Instant::now(),
             lead_in,
@@ -715,6 +740,11 @@ impl Play {
             self.combo += 1;
             self.max_combo = self.max_combo.max(self.combo);
         }
+        self.wife4_max += 2.0;
+        self.wife4 += match (j, err) {
+            (Judgement::Miss, _) | (_, None) => WIFE_MISS,
+            (_, Some(e)) => wife3(e, 1.0),
+        };
         if let Rules::Etterna { judge } = self.rules {
             self.wife_max += 2.0;
             self.wife += match (j, err) {
@@ -812,6 +842,9 @@ impl Play {
                 self.last_mine = Some(Instant::now());
                 if self.rules.is_etterna() {
                     self.wife += WIFE_MINE;
+                }
+                if self.opts.allow_special {
+                    self.wife4 += WIFE_MINE;
                 }
             }
             k += 1;
@@ -945,11 +978,23 @@ impl Play {
             mines: (self.mines_hit, self.mines.iter().map(Vec::len).sum()),
             manip: manip(&self.chart.notes, &self.press_at, self.rules),
             rush: rush(&self.chart.notes, &self.press_at, self.rules),
+            wife_j4: self.wife4 / self.wife4_max.max(1.0) * 100.0,
+            manip_acc_j4: manip(
+                &self.chart.notes,
+                &self.press_at,
+                Rules::Etterna { judge: 4 },
+            )
+            .and_then(|m| m.accuracy),
             vibro: (
                 self.ghost,
                 self.key_counts.iter().map(|c| *c as usize).sum(),
             ),
         });
+    }
+
+    /// Whether the play scrolls with the map's SV and BPM changes.
+    pub fn follows_sv(&self) -> bool {
+        self.opts.sv
     }
 
     /// The music rate this play runs at.
@@ -2293,13 +2338,18 @@ mod tests {
     #[test]
     fn stretch_real_song() {
         use rodio::Source;
-        let Some(p) = std::env::var_os("JOSU_TEST_AUDIO") else { return };
+        let Some(p) = std::env::var_os("JOSU_TEST_AUDIO") else {
+            return;
+        };
         let p = std::path::PathBuf::from(p);
         for pitch in [true, false] {
             let t = std::time::Instant::now();
             let src = load_audio_rate(&p, 1.3, pitch).unwrap();
             let secs = src.total_duration().map(|d| d.as_secs_f64());
-            println!("pitch {pitch}: loaded in {:.2}s, length {secs:?}", t.elapsed().as_secs_f64());
+            println!(
+                "pitch {pitch}: loaded in {:.2}s, length {secs:?}",
+                t.elapsed().as_secs_f64()
+            );
         }
         let d = rodio::Decoder::new(std::io::BufReader::new(File::open(&p).unwrap())).unwrap();
         let (ch, sr) = (d.channels() as usize, d.sample_rate() as f64);
@@ -2332,6 +2382,57 @@ mod tests {
             let f = crossings(&out[2000..out.len() - 2000]);
             assert!((f - 882.0).abs() < 15.0, "{rate}: {f} crossings/s");
         }
+    }
+
+    /// The same mashed play under osu! OD 1 and Etterna J4: the results'
+    /// manip accuracy follows the rules, what goes into your skills doesn't.
+    #[test]
+    fn lenient_rules_dont_inflate_skills() {
+        use crate::chart::Note;
+        let play = |rules: Rules| {
+            let mut p = special_play(false);
+            // A 1/4 trill, 120 ms per note, between columns 0 and 1.
+            p.chart.notes = (0..41)
+                .map(|k| Note {
+                    col: k % 2,
+                    start: 1000.0 + 120.0 * k as f64,
+                    end: None,
+                })
+                .collect();
+            p.chart.specials.clear();
+            p.opts.rules = Some(rules);
+            let mut p = Play::new(p.chart.clone(), None, p.opts.clone());
+            // Mashed as chords, 40 ms late from the middle of each pair.
+            for k in 0..41 {
+                let pair = k - k % 2;
+                let t = 1000.0 + 120.0 * pair as f64 + 60.0 + 40.0;
+                p.press(k % 2, t);
+                p.release(k % 2, t + 5.0);
+            }
+            p.finish(false);
+            p.results.take().unwrap()
+        };
+        let lenient = play(Rules::Osu { od: 1.0 });
+        let strict = play(Rules::Etterna { judge: 4 });
+        let (lm, sm) = (lenient.manip.unwrap(), strict.manip.unwrap());
+        assert!(lm.score > 90.0 && sm.score > 90.0, "both see the manip");
+        assert!(
+            lm.accuracy.unwrap() > sm.accuracy.unwrap() + 10.0,
+            "OD 1 is kinder on the results: {:?} vs {:?}",
+            lm.accuracy,
+            sm.accuracy
+        );
+        // What your skills use is the same either way.
+        assert!((lenient.wife_j4 - strict.wife_j4).abs() < 1e-9);
+        assert_eq!(lenient.manip_acc_j4, strict.manip_acc_j4);
+        assert_eq!(lenient.manip_acc_j4, sm.accuracy);
+        println!(
+            "OD 1: manip acc {:.1}% | J4: {:.1}% | skills use {:.1}% (Wife3 J4 {:.1}%)",
+            lm.accuracy.unwrap(),
+            sm.accuracy.unwrap(),
+            lenient.manip_acc_j4.unwrap(),
+            lenient.wife_j4
+        );
     }
 
     #[test]
@@ -2492,7 +2593,22 @@ mod tests {
 
     #[test]
     fn windows() {
-        assert_eq!(Rules::Osu { od: 8.0 }.windows()[1], 40.0);
+        // lazer's windows at OD 10, as its song select shows them.
+        assert_eq!(
+            Rules::Osu { od: 10.0 }.windows(),
+            [13.5, 34.5, 67.5, 97.5, 121.5, 158.5]
+        );
+        assert_eq!(Rules::Osu { od: 8.0 }.windows()[1], 40.5);
+        // ... and at OD 0.
+        assert_eq!(
+            Rules::Osu { od: 0.0 }.windows(),
+            [22.5, 64.5, 97.5, 127.5, 151.5, 188.5]
+        );
+        // At OD 2 the MAX window is wider than stable's fixed 16 ms.
+        assert_eq!(
+            Rules::Osu { od: 2.0 }.windows(),
+            [21.5, 58.5, 91.5, 121.5, 145.5, 182.5]
+        );
         let j9 = Rules::Etterna { judge: 9 }.windows();
         assert!((j9[0] - 4.5).abs() < 1e-9 && (j9[3] - 27.0).abs() < 1e-9 && j9[4] == 180.0);
     }
