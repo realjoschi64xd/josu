@@ -885,7 +885,7 @@ impl App {
                 changed = true;
             }
             ui.label("SV %").on_hover_text(
-                "Only maps whose share of notes scrolling more than 10% faster or slower than the map's main speed (BPM changes x SV) is in this range",
+                "Only maps whose share of notes read during real SV (the scroll speed, BPM changes x SV, changing 3+ times within a second) is in this range",
             );
             let (mut lo, mut hi) = (self.settings.sv_min, self.settings.sv_max);
             let a = ui.add(egui::DragValue::new(&mut lo).range(0.0..=100.0).speed(1.0).suffix("%"));
@@ -1305,7 +1305,7 @@ e.g. the \"delete this\" entries map packs include",
                         Some(v) => ui.label(format!("{:.0}%", v * 100.0)),
                         None => ui.label("–"),
                     }
-                    .on_hover_text("Share of the notes scrolling more than 10% faster or slower than the map's main speed (BPM changes x SV)");
+                    .on_hover_text("Share of the notes read during real SV: the scroll speed (BPM changes x SV) changes 3+ times, by over 10%, in the second before the note. A few speed sections or one stop don't count.");
                 });
                 row.col(|ui| {
                     ui.label(game_of(&r.map));
@@ -2050,7 +2050,7 @@ e.g. the \"delete this\" entries map packs include",
                         .text(if v > 0.0 { format!("{v:.2}") } else { "–".into() }),
                 )
                 .on_hover_text(format!(
-                    "Rated like the skillsets, from your {} plays on maps where at least {:.0}% of the notes scroll more than 10% off the main speed (BPM changes x SV), played with the map's SV on. Readability is a skill of its own: compare this with your skillsets to see how much SV costs you.",
+                    "Rated like the skillsets, from your {} plays on maps where at least {:.0}% of the notes are read during real SV (3+ speed changes within a second), played with the map's SV on. Readability is a skill of its own: compare this with your skillsets to see how much SV costs you.",
                     p.sv_plays, self.settings.sv_skill_min
                 ));
                 let mut t = self.settings.sv_skill_min;
@@ -2152,7 +2152,7 @@ e.g. the \"delete this\" entries map packs include",
         }
         if k == skills::SV {
             ui.weak(format!(
-                "Maps where at least {:.0}% of the notes scroll more than 10% off the main speed, by overall MSD (which ignores SV, so they play harder than their MSD). Keep \"Follow SV\" on in Skin & play or the SV won't show.",
+                "Maps where at least {:.0}% of the notes are read during real SV (3+ speed changes within a second), by overall MSD (which ignores SV, so they play harder than their MSD). Keep \"Follow SV\" on in Skin & play or the SV won't show.",
                 self.settings.sv_skill_min
             ));
         }
@@ -2444,6 +2444,7 @@ impl eframe::App for App {
                                     stars: None,
                                     sv: None,
                                     sv_on: Some(p.follows_sv()),
+                                    sv_ver: 0,
                                     ssr: None,
                                 };
                                 let tx = self.score_tx.clone();
@@ -2451,9 +2452,10 @@ impl eframe::App for App {
                                 std::thread::spawn(move || {
                                     score.ssr = skills::ssr(&score.path, score.rate, score.wife);
                                     score.stars = skills::stars(&score.path, score.rate);
-                                    score.sv = josu_core::osu::read(&score.path)
-                                        .and_then(|m| m.sv)
-                                        .map(f64::from);
+                                    if let Some(m) = josu_core::osu::read(&score.path) {
+                                        score.sv = m.sv.map(f64::from);
+                                        score.sv_ver = m.sv_ver;
+                                    }
                                     let _ = skills::append(&file, &score);
                                     let _ = tx.send(score);
                                 });

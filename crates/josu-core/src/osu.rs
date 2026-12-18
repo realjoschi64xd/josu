@@ -23,11 +23,14 @@ pub struct MapInfo {
     /// `path` is then the converted .osu.
     #[serde(default)]
     pub source: Option<PathBuf>,
-    /// Share of the notes (0-1) that scroll more than 10 % faster or slower
-    /// than the map's main speed (BPM changes x SV, as osu!mania scrolls).
-    /// None in scan caches from before it was measured.
+    /// Share of the notes (0-1) read while the scroll speed (BPM changes x
+    /// SV) is changing by more than 10 % (see `sv_share`). None in scan
+    /// caches from before it was measured.
     #[serde(default)]
     pub sv: Option<f32>,
+    /// Which SV measure `sv` came from ([`SV_VER`]).
+    #[serde(default)]
+    pub sv_ver: u8,
 }
 
 impl MapInfo {
@@ -78,6 +81,7 @@ pub fn parse(path: PathBuf, text: &str) -> MapInfo {
         long_notes: 0,
         source: None,
         sv: None,
+        sv_ver: 0,
     };
     // time, beat length, uninherited
     let mut points: Vec<(f64, f64, bool)> = Vec::new();
@@ -156,51 +160,42 @@ pub fn parse(path: PathBuf, text: &str) -> MapInfo {
     }
     if info.mode == 3 {
         info.sv = Some(sv_share(&mut points, &josu_scroll, &mut times));
+        info.sv_ver = SV_VER;
     }
     info
 }
 
-/// Share of the notes at `times` whose scroll speed is more than 10 % off
-/// the map's main speed. Speed = BPM / main BPM x SV, like osu!mania
-/// (`[JosuScroll]`, a converted Quaver chart's exact speeds, wins if given).
+/// Version of the SV measure; scan caches and saved plays with another one
+/// are measured again.
+pub const SV_VER: u8 = 2;
+
+/// Share of the notes at `times` that you read while the scroll speed is
+/// really changing: within the second before the note is hit, the speed
+/// (BPM x SV, like osu!mania; `[JosuScroll]` from a Quaver chart wins if
+/// given) changes at least 3 times and by more than 10 % in all. A map with
+/// a few BPM sections, a single stop, or anti-SV that's slightly off stays
+/// low; stutters, ramps and teleports count. Short blips that barely move
+/// the notes (a green line a few ms after a red one) are ignored.
 fn sv_share(points: &mut [(f64, f64, bool)], josu: &[(f64, f64)], times: &mut [f64]) -> f32 {
+    const WINDOW: f64 = 1000.0;
+    // At least this many speed changes in that second: SV, not a jump to
+    // another constant speed (or two).
+    const MIN_CHANGES: usize = 3;
     if times.is_empty() {
         return 0.0;
     }
     times.sort_by(f64::total_cmp);
-    let (first, last) = (times[0], times[times.len() - 1]);
     // (start, speed) segments, in time order.
-    let mut segs: Vec<(f64, f64)> = Vec::new();
+    let mut raw: Vec<(f64, f64)> = Vec::new();
     if !josu.is_empty() {
-        segs = josu.to_vec();
-        segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        raw = josu.to_vec();
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
     } else {
         // Uninherited points first when two share a time.
         points.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.2.cmp(&a.2)));
         let Some(&(_, b0, _)) = points.iter().find(|p| p.2 && p.1 > 0.0) else {
             return 0.0;
         };
-        // Main BPM: the one covering the most of the notes' time span.
-        let mut spans: Vec<(f64, f64)> = Vec::new(); // (bpm, ms)
-        let reds: Vec<(f64, f64)> = points
-            .iter()
-            .filter(|p| p.2 && p.1 > 0.0)
-            .map(|p| (p.0, 60_000.0 / p.1))
-            .collect();
-        for (i, &(t, bpm)) in reds.iter().enumerate() {
-            let end = reds.get(i + 1).map_or(last, |n| n.0).min(last);
-            let start = if i == 0 { first } else { t.max(first) };
-            if end > start {
-                match spans.iter_mut().find(|s| (s.0 - bpm).abs() < 1e-6) {
-                    Some(s) => s.1 += end - start,
-                    None => spans.push((bpm, end - start)),
-                }
-            }
-        }
-        let main = spans
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map_or(60_000.0 / b0, |s| s.0);
         let (mut bpm, mut sv) = (60_000.0 / b0, 1.0);
         for &(t, v, red) in points.iter() {
             if red {
@@ -211,22 +206,71 @@ fn sv_share(points: &mut [(f64, f64, bool)], josu: &[(f64, f64)], times: &mut [f
             } else if v < 0.0 {
                 sv = (-100.0 / v).clamp(0.01, 10.0);
             }
-            segs.push((t, bpm / main * sv));
+            raw.push((t, bpm * sv));
         }
     }
-    let speed_at = |t: f64| -> f64 {
-        let i = segs.partition_point(|s| s.0 <= t);
-        if i == 0 {
-            segs.first().map_or(1.0, |s| s.1)
-        } else {
-            segs[i - 1].1
+    // Speeds relative to the one the notes spend the most time at (the first
+    // BPM can be a teleport of 1e73 BPM), so "moves the notes by x ms" below
+    // is in normal scrolling.
+    let (first, last) = (times[0], times[times.len() - 1]);
+    let mut spent: std::collections::HashMap<i64, (f64, f64)> = Default::default();
+    for (i, &(t, v)) in raw.iter().enumerate() {
+        let end = raw.get(i + 1).map_or(last, |n| n.0).min(last);
+        let begin = if i == 0 { first } else { t.max(first) };
+        if end > begin && v > 0.0 && v.is_finite() {
+            let e = spent
+                .entry((v.ln() * 50.0).round() as i64)
+                .or_insert((v, 0.0));
+            e.1 += end - begin;
         }
+    }
+    if let Some(&(main, _)) = spent.values().max_by(|a, b| a.1.total_cmp(&b.1)) {
+        for r in raw.iter_mut() {
+            r.1 /= main;
+        }
+    }
+    // Drop blips that aren't SV: a change that moves the notes less than
+    // 5 ms worth of scrolling, or a short (< 100 ms, < 30 ms worth) one on
+    // its own, with no other change within 0.5 s either side, like a green
+    // line a few ms after a red one. Runs of short changes (stutters,
+    // teleports) are kept.
+    let mut segs: Vec<(f64, f64)> = Vec::new();
+    let start = |k: usize| raw.get(k).map_or(f64::INFINITY, |n| n.0);
+    for (i, &(t, v)) in raw.iter().enumerate() {
+        if let Some(&(_, prev)) = segs.last() {
+            let dur = start(i + 1) - t;
+            let moved = dur * (v - prev).abs();
+            let alone = i > 0 && t - raw[i - 1].0 >= 500.0 && start(i + 2) - start(i + 1) >= 500.0;
+            if moved < 5.0 || (alone && dur < 100.0 && moved < 30.0) || (v - prev).abs() < 1e-9 {
+                continue;
+            }
+        }
+        segs.push((t, v));
+    }
+    if segs.len() < 2 {
+        return 0.0;
+    }
+    let changing = |t: f64| -> bool {
+        // Segments active during [t - WINDOW, t].
+        let a = segs
+            .partition_point(|s| s.0 <= t - WINDOW)
+            .saturating_sub(1);
+        let b = segs.partition_point(|s| s.0 <= t);
+        if b == 0 {
+            return false;
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+        for s in &segs[a..b] {
+            lo = lo.min(s.1.max(0.0));
+            hi = hi.max(s.1);
+        }
+        // Dense: several changes, not one jump to another constant speed.
+        let changes =
+            segs[a..b].len().saturating_sub(1) + usize::from(segs[a].0 > t - WINDOW && a > 0);
+        hi > lo * 1.10 + 1e-9 && changes >= MIN_CHANGES
     };
-    let off = times
-        .iter()
-        .filter(|&&t| (speed_at(t) - 1.0).abs() > 0.10)
-        .count();
-    off as f32 / times.len() as f32
+    let n = times.iter().filter(|&&t| changing(t)).count();
+    n as f32 / times.len() as f32
 }
 
 #[cfg(test)]
@@ -264,23 +308,45 @@ mod tests {
 
     #[test]
     fn sv_share_counts_speed_changes() {
+        // Notes every 500 ms from 1000 to 10500.
         // Constant: none.
         assert_eq!(sv_map("0,500,4,1,0,100,1,0\n"), 0.0);
-        // SV 0.5x from the middle (notes at 6000+): half the notes.
+        // One SV change to 0.5x at 5900: just another speed, not SV.
         assert_eq!(
             sv_map("0,500,4,1,0,100,1,0\n5900,-200,4,1,0,100,0,0\n"),
-            0.5
+            0.0
         );
-        // A BPM change for the last 5 notes: they scroll 2x, a quarter.
-        assert_eq!(
-            sv_map("0,500,4,1,0,100,1,0\n8400,250,4,1,0,100,1,0\n"),
-            0.25
-        );
+        // Same for one BPM change.
+        assert_eq!(sv_map("0,500,4,1,0,100,1,0\n8400,250,4,1,0,100,1,0\n"), 0.0);
         // Small changes (5 % SV, a few BPM) are ignored.
         assert_eq!(
             sv_map("0,500,4,1,0,100,1,0\n5900,-95.2,4,1,0,100,0,0\n"),
             0.0
         );
         assert_eq!(sv_map("0,500,4,1,0,100,1,0\n5900,480,4,1,0,100,1,0\n"), 0.0);
+        // Anti-SV done a bit late: BPM doubles at 5900, the green line that
+        // halves it back comes 5 ms later. Barely moves anything: ignored.
+        assert_eq!(
+            sv_map("0,500,4,1,0,100,1,0\n5900,250,4,1,0,100,1,0\n5905,-200,4,1,0,100,0,0\n"),
+            0.0
+        );
+        // Dense SV: the speed flips every 300 ms all map long.
+        let mut dense = String::from("0,500,4,1,0,100,1,0\n");
+        for k in 0..40 {
+            let v = if k % 2 == 0 { -50.0 } else { -100.0 };
+            dense += &format!("{},{v},4,1,0,100,0,0\n", 600 + 300 * k);
+        }
+        assert_eq!(sv_map(&dense), 0.95); // all but the first note (2 changes so far)
+                                          // A short dip (three changes within a second, at 5000-5200) counts
+                                          // only around it; a lone stop later doesn't.
+        let dip = "0,500,4,1,0,100,1,0\n5000,-125,4,1,0,100,0,0\n5100,-80,4,1,0,100,0,0\n5200,-100,4,1,0,100,0,0\n8000,-10000,4,1,0,100,0,0\n8200,-100,4,1,0,100,0,0\n";
+        assert_eq!(sv_map(dip), 0.05); // only the note at 5500
+                                       // Stutter SV: 20 ms at 0.3x then back to 1x, every 100 ms.
+        let mut stutter = String::from("0,500,4,1,0,100,1,0\n");
+        for k in 0..110 {
+            stutter += &format!("{},-333.33,4,1,0,100,0,0\n", 600 + 100 * k);
+            stutter += &format!("{},-100,4,1,0,100,0,0\n", 620 + 100 * k);
+        }
+        assert_eq!(sv_map(&stutter), 1.0);
     }
 }

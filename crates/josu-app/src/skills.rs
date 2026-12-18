@@ -69,6 +69,9 @@ pub struct Score {
     pub sv: Option<f64>,
     #[serde(default)]
     pub sv_on: Option<bool>,
+    /// Which SV measure `sv` came from (`josu_core::osu::SV_VER`).
+    #[serde(default)]
+    pub sv_ver: u8,
     /// Score rating: overall, then the seven skillsets.
     pub ssr: Option<[f64; 8]>,
 }
@@ -144,10 +147,11 @@ pub fn backfill(scores: &mut [Score]) -> bool {
                 changed = true;
             }
         }
-        if s.ln.is_none() || s.sv.is_none() {
+        if s.ln.is_none() || s.sv.is_none() || s.sv_ver != josu_core::osu::SV_VER {
             if let Some(m) = josu_core::osu::read(&s.path) {
                 s.ln = Some(m.ln_ratio() as f64);
                 s.sv = m.sv.map(|v| v as f64);
+                s.sv_ver = m.sv_ver;
                 changed = true;
             }
         }
@@ -531,6 +535,7 @@ mod tests {
             stars: None,
             sv: None,
             sv_on: None,
+            sv_ver: 0,
             ssr: Some([v; 8]),
         };
         let p = Profile::from_scores(
@@ -560,6 +565,7 @@ mod tests {
             stars: Some(v),
             sv: None,
             sv_on: None,
+            sv_ver: 0,
             ssr: Some([20.0; 8]),
         };
         // LN level in stars: the average of good LN plays (70 %+ Wife3).
@@ -598,6 +604,7 @@ mod tests {
             stars: None,
             sv: Some(sv),
             sv_on: on,
+            sv_ver: 0,
             ssr: Some([20.0; 8]),
         };
         let scores = [
@@ -640,6 +647,7 @@ mod tests {
             stars: None,
             sv: None,
             sv_on: None,
+            sv_ver: 0,
             ssr: Some([v; 8]),
         };
         let p = Profile::from_scores(&[s(50.0, 25.0), s(40.0, 22.0), s(2.0, 18.0)], 40.0, 20.0);

@@ -42,8 +42,10 @@ impl ScanCache {
             let m = match v.get("m") {
                 Some(Value::Null) | None => None,
                 Some(m) => match serde_json::from_value::<MapInfo>(m.clone()) {
-                    // Mania maps cached before SV was measured: read again.
-                    Ok(m) if m.is_mania() && m.sv.is_none() => continue,
+                    // Mania maps cached before this SV measure: read again.
+                    Ok(m) if m.is_mania() && (m.sv.is_none() || m.sv_ver != osu::SV_VER) => {
+                        continue
+                    }
                     Ok(m) => Some(m),
                     Err(_) => continue,
                 },
