@@ -23,6 +23,18 @@ pub const MANIP: usize = 7;
 pub const LN: usize = 8;
 /// Skill index of SV (maps whose scroll speed changes a lot).
 pub const SV: usize = 9;
+/// The four map types, by DanOverlay's name (`primary_role`) and ours. Its
+/// "speed" is streams.
+pub const TYPES: [(&str, &str); 4] = [
+    ("jack", "Jack"),
+    ("speed", "Stream"),
+    ("tech", "Tech"),
+    ("stamina", "Stamina"),
+];
+
+/// A map type gets a rating once you've played this many maps of it.
+pub const TYPE_MIN_MAPS: usize = 3;
+
 /// LN plays count from this Wife3 J4 accuracy (%)...
 pub const LN_WIFE: f64 = 70.0;
 /// ...your LN level is the average of your best this many...
@@ -72,6 +84,9 @@ pub struct Score {
     /// Which SV measure `sv` came from (`josu_core::osu::SV_VER`).
     #[serde(default)]
     pub sv_ver: u8,
+    /// What kind of map it is, by DanOverlay (`primary_role`, see [`TYPES`]).
+    #[serde(default)]
+    pub role: Option<String>,
     /// Score rating: overall, then the seven skillsets.
     pub ssr: Option<[f64; 8]>,
 }
@@ -238,6 +253,11 @@ pub struct Profile {
     /// how many such plays; the SV share it used.
     pub sv: f64,
     pub sv_plays: usize,
+    /// Your rating per map type ([`TYPES`]), from your plays on maps with that
+    /// role (overall score rating, best per map; 0 until [`TYPE_MIN_MAPS`]),
+    /// and how many such maps.
+    pub types: [f64; 4],
+    pub type_maps: [usize; 4],
     pub sv_min: f64,
 }
 
@@ -282,6 +302,19 @@ impl Profile {
         p.manip = aggregate(&manip_best.values().copied().collect::<Vec<_>>());
         p.ln_min = ln_min;
         p.sv_min = sv_min;
+        for (t, (role, _)) in TYPES.iter().enumerate() {
+            let mut best: HashMap<&Path, f64> = HashMap::new();
+            for s in scores {
+                if let (Some(v), true) = (s.ssr, s.counts() && s.role.as_deref() == Some(*role)) {
+                    let b = best.entry(s.path.as_path()).or_insert(0.0);
+                    *b = b.max(v[0]);
+                }
+            }
+            p.type_maps[t] = best.len();
+            if best.len() >= TYPE_MIN_MAPS {
+                p.types[t] = aggregate(&best.into_values().collect::<Vec<_>>());
+            }
+        }
         let mut sv_best: HashMap<&Path, f64> = HashMap::new();
         for s in scores {
             if let (Some(sv), Some(v), true) = (s.sv, s.ssr, s.counts() && s.sv_on != Some(false)) {
@@ -339,6 +372,19 @@ impl Profile {
             self.sv
         } else {
             self.skills[k]
+        }
+    }
+
+    /// Your level for a skill and/or map type ([`TYPES`]) pick: the skill's
+    /// rating; for just a type, your rating on maps of that type; for neither,
+    /// your overall rating. 0 = no plays to tell from.
+    pub fn level(&self, skill: Option<usize>, kind: Option<usize>) -> f64 {
+        if let Some(k) = skill {
+            return self.rating(k);
+        }
+        match kind.map(|t| self.types[t]) {
+            Some(v) if v > 0.0 => v,
+            _ => self.overall,
         }
     }
 }
@@ -403,9 +449,13 @@ pub struct Suggestion {
 /// manip: the overall MSD of maps whose main skillset is mashable.
 ///
 /// For LN: the osu! star rating of maps with at least `ln_min` (0-1) long
-/// notes.
-pub fn map_skill_ln(r: &Rated, k: usize, ln_min: f64, sv_min: f64) -> Option<(f64, f64)> {
+/// notes. For any skill (None): the overall MSD.
+pub fn map_skill_ln(r: &Rated, k: Option<usize>, ln_min: f64, sv_min: f64) -> Option<(f64, f64)> {
     let d = r.result.as_ref().ok()?;
+    let Some(k) = k else {
+        let o = d.overall_msd?;
+        return Some((o, o));
+    };
     if k == SV {
         let o = d.overall_msd?;
         return (r.map.sv.unwrap_or(0.0) as f64 >= sv_min).then_some((o, o));
@@ -426,14 +476,15 @@ pub fn map_skill_ln(r: &Rated, k: usize, ln_min: f64, sv_min: f64) -> Option<(f6
     Some((get(k), top))
 }
 
-/// Up to `n` maps that are mostly skillset `k` with an MSD in `lo..=hi` in
-/// it, picked at random by `seed`. With `rates`, maps outside the range are
+/// Up to `n` maps that are mostly skill `k` (None = any) and of type `kind`
+/// ([`TYPES`], None = any) with an MSD in `lo..=hi` in that skill, picked at random by `seed`. With `rates`, maps outside the range are
 /// offered at the rate (0.8x-1.5x) that brings them into it; MSD grows about
 /// in step with the rate, so that MSD is an estimate.
 #[allow(clippy::too_many_arguments)]
 pub fn suggest(
     rated: &[Rated],
-    k: usize,
+    k: Option<usize>,
+    kind: Option<usize>,
     lo: f64,
     hi: f64,
     rates: bool,
@@ -450,6 +501,16 @@ pub fn suggest(
     for (idx, r) in rated.iter().enumerate() {
         if r.map.keys != 4 || skip.contains(&r.map.path) || !keep(r) {
             continue;
+        }
+        if let Some(t) = kind {
+            let role = r
+                .result
+                .as_ref()
+                .ok()
+                .and_then(|d| d.primary_role.as_deref());
+            if role != Some(TYPES[t].0) {
+                continue;
+            }
         }
         let m = &r.map;
         if !seen.insert((
@@ -536,6 +597,7 @@ mod tests {
             sv: None,
             sv_on: None,
             sv_ver: 0,
+            role: None,
             ssr: Some([v; 8]),
         };
         let p = Profile::from_scores(
@@ -566,6 +628,7 @@ mod tests {
             sv: None,
             sv_on: None,
             sv_ver: 0,
+            role: None,
             ssr: Some([20.0; 8]),
         };
         // LN level in stars: the average of good LN plays (70 %+ Wife3).
@@ -605,6 +668,7 @@ mod tests {
             sv: Some(sv),
             sv_on: on,
             sv_ver: 0,
+            role: None,
             ssr: Some([20.0; 8]),
         };
         let scores = [
@@ -616,6 +680,57 @@ mod tests {
         let p = Profile::from_scores(&scores, 40.0, 20.0);
         assert_eq!(p.sv_plays, 2);
         assert!(p.sv > 0.0 && p.rating(SV) == p.sv);
+    }
+
+    #[test]
+    fn level_of_a_skill_and_type() {
+        let mut p = Profile {
+            overall: 18.0,
+            ln: 3.5,
+            ..Default::default()
+        };
+        p.skills = [20.0, 17.0, 16.0, 15.0, 11.0, 13.0, 0.0];
+        assert_eq!(p.level(None, None), 18.0);
+        p.types = [13.0, 20.0, 0.0, 15.0];
+        assert_eq!(p.level(None, Some(0)), 13.0);
+        assert_eq!(p.level(None, Some(2)), 18.0); // no tech rating: overall
+        assert_eq!(p.level(Some(LN), Some(0)), 3.5); // the skill decides
+    }
+
+    #[test]
+    fn types_go_by_the_maps_role() {
+        let s = |role: &str, path: &str, v: f64| Score {
+            time: 0,
+            path: PathBuf::from(path),
+            artist: String::new(),
+            title: String::new(),
+            version: String::new(),
+            rate: 1.0,
+            rules: String::new(),
+            accuracy: 95.0,
+            wife: 95.0,
+            manip: None,
+            manip_acc: None,
+            ln: None,
+            stars: None,
+            sv: None,
+            sv_on: None,
+            sv_ver: 0,
+            role: Some(role.into()),
+            // Technical (6) is the top skillset, but the role decides.
+            ssr: Some([v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, v]),
+        };
+        let scores = [
+            s("jack", "a", 20.0),
+            s("jack", "a", 18.0), // same map: only the best counts
+            s("jack", "b", 20.0),
+            s("jack", "c", 20.0),
+            s("speed", "d", 25.0),
+        ];
+        let p = Profile::from_scores(&scores, 40.0, 20.0);
+        assert_eq!(p.type_maps, [3, 1, 0, 0]);
+        assert!(p.types[0] > 10.0);
+        assert_eq!(p.types[1..], [0.0; 3]); // too few maps
     }
 
     #[test]
@@ -648,6 +763,7 @@ mod tests {
             sv: None,
             sv_on: None,
             sv_ver: 0,
+            role: None,
             ssr: Some([v; 8]),
         };
         let p = Profile::from_scores(&[s(50.0, 25.0), s(40.0, 22.0), s(2.0, 18.0)], 40.0, 20.0);

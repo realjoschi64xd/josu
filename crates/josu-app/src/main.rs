@@ -449,7 +449,10 @@ struct App {
     profile: skills::Profile,
     score_tx: mpsc::Sender<skills::Score>,
     score_rx: mpsc::Receiver<skills::Score>,
-    skill_pick: Option<usize>,
+    /// What to play: a skill (None = any; unset = your weakest)...
+    skill_pick: Option<Option<usize>>,
+    /// ...and a map type (`skills::TYPES`, None = any).
+    type_pick: Option<usize>,
     goal: skills::Goal,
     suggest_rates: bool,
     hide_played: bool,
@@ -553,6 +556,7 @@ impl App {
             score_tx: score_chan.0,
             score_rx: score_chan.1,
             skill_pick: None,
+            type_pick: None,
             goal: skills::Goal::Train,
             suggest_rates: true,
             hide_played: false,
@@ -577,10 +581,13 @@ impl App {
         );
         app.skin = load_skin(&app.settings.skin);
         // `josu-app --demo` opens straight into the skin test chart.
+        // `josu-app --skills` opens on the Skills tab.
         // `josu-app --play <map.osu>` opens straight into that map.
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--demo") {
             app.start_demo();
+        } else if args.iter().any(|a| a == "--skills") {
+            app.tab = Tab::Skills;
         } else if let Some(p) = args
             .iter()
             .position(|a| a == "--play")
@@ -673,9 +680,33 @@ impl App {
                 if stopped { " (stopped early)" } else { "" }
             );
             self.rated = rated;
+            self.fill_roles();
             self.job = None;
             self.view_dirty = true;
         }
+    }
+
+    /// Give saved plays from before roles were stored their map's role.
+    fn fill_roles(&mut self) {
+        if self.scores.iter().all(|s| s.role.is_some()) {
+            return;
+        }
+        let roles: HashMap<&std::path::Path, &String> = self
+            .rated
+            .iter()
+            .filter_map(|r| {
+                let role = r.result.as_ref().ok()?.primary_role.as_ref()?;
+                Some((r.map.path.as_path(), role))
+            })
+            .collect();
+        for s in self.scores.iter_mut().filter(|s| s.role.is_none()) {
+            s.role = roles.get(s.path.as_path()).map(|r| r.to_string());
+        }
+        self.profile = skills::Profile::from_scores(
+            &self.scores,
+            self.settings.ln_skill_min,
+            self.settings.sv_skill_min,
+        );
     }
 
     fn rebuild_view(&mut self) {
@@ -1967,6 +1998,8 @@ e.g. the \"delete this\" entries map packs include",
         ui.add_space(6.0);
         let top = p.skills.iter().cloned().fold(1.0, f64::max);
         let weakest = p.weakest();
+        ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
         egui::Grid::new("skills_grid")
             .num_columns(4)
             .spacing([14.0, 6.0])
@@ -2036,12 +2069,7 @@ e.g. the \"delete this\" entries map packs include",
                 });
                 ui.label("");
                 ui.end_row();
-            });
         // SV, a skill of its own as well.
-        egui::Grid::new("sv_grid")
-            .num_columns(4)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
                 ui.label(egui::RichText::new("SV").italics());
                 let v = p.sv;
                 ui.add(
@@ -2067,6 +2095,43 @@ e.g. the \"delete this\" entries map packs include",
                 ui.label("");
                 ui.end_row();
             });
+        });
+        // The four map types on the right.
+        ui.add_space(30.0);
+        let weakest_type = (0..4)
+            .filter(|&t| p.types[t] > 0.0)
+            .min_by(|&a, &b| p.types[a].total_cmp(&p.types[b]));
+        egui::Grid::new("types_grid")
+            .num_columns(3)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                for (t, (_, n)) in skills::TYPES.iter().enumerate() {
+                    let v = p.types[t];
+                    let weak = weakest_type == Some(t);
+                    let name = egui::RichText::new(*n);
+                    ui.label(if weak {
+                        name.strong().color(egui::Color32::from_rgb(255, 215, 90))
+                    } else {
+                        name
+                    });
+                    ui.add(
+                        egui::ProgressBar::new((v / top).min(1.0) as f32)
+                            .desired_width(260.0)
+                            .text(if v > 0.0 {
+                                format!("{v:.2}")
+                            } else {
+                                format!("{} of {} maps", p.type_maps[t], skills::TYPE_MIN_MAPS)
+                            }),
+                    )
+                    .on_hover_text(format!(
+                        "From your plays on {} maps whose role (Library) is {}: your best play on each, by overall score rating. Needs {} maps.",
+                        p.type_maps[t], skills::TYPES[t].0, skills::TYPE_MIN_MAPS
+                    ));
+                    ui.label(egui::RichText::new(if weak { "weakest" } else { "" }).weak());
+                    ui.end_row();
+                }
+            });
+        });
         if (self.settings.ln_skill_min - p.ln_min).abs() > 1e-9
             || (self.settings.sv_skill_min - p.sv_min).abs() > 1e-9
         {
@@ -2090,23 +2155,47 @@ e.g. the \"delete this\" entries map packs include",
                 }
             }
         });
-        let default_k = weakest;
-        let mut k = self.skill_pick.unwrap_or(default_k);
+        let mut k = self.skill_pick.unwrap_or(Some(weakest));
+        let mut kind = self.type_pick;
         ui.horizontal(|ui| {
-            ui.label("Skillset");
+            ui.label("Skill");
             egui::ComboBox::from_id_salt("skill_pick")
-                .selected_text(names[k])
+                .selected_text(k.map_or("Any", |k| names[k]))
+                .height(300.0)
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut k, None, "Any");
                     for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut k, i, *n);
+                        ui.selectable_value(&mut k, Some(i), *n);
                     }
                 });
-            if k != self.skill_pick.unwrap_or(default_k) {
-                self.skill_pick = Some(k);
-            }
-            let rating = if p.rating(k) > 0.0 {
-                p.rating(k)
-            } else if k == skills::LN {
+            ui.label("Type");
+            egui::ComboBox::from_id_salt("type_pick")
+                .selected_text(kind.map_or("Any", |t| skills::TYPES[t].1))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut kind, None, "Any");
+                    for (i, t) in skills::TYPES.iter().enumerate() {
+                        ui.selectable_value(&mut kind, Some(i), t.1);
+                    }
+                })
+                .response
+                .on_hover_text("What kind of map it is, by DanOverlay. With a skill picked too, maps must be both, e.g. LN + Tech.");
+        });
+        if k != self.skill_pick.unwrap_or(Some(weakest)) {
+            self.skill_pick = Some(k);
+        }
+        self.type_pick = kind;
+        let is_ln = k == Some(skills::LN);
+        let level = p.level(k, kind);
+        ui.horizontal(|ui| {
+            let rating = if level > 0.0 {
+                let of = match (k, kind) {
+                    (Some(k), _) => names[k],
+                    (None, Some(t)) => skills::TYPES[t].1,
+                    (None, None) => "overall",
+                };
+                ui.label(format!("Your {of} level"));
+                level
+            } else if is_ln {
                 ui.label("Your LN level (★)").on_hover_text(format!(
                     "Set by hand until you have {} plays on LN maps with {:.0}%+ Wife3 J4 ({} so far)",
                     skills::LN_MIN_PLAYS,
@@ -2128,12 +2217,12 @@ e.g. the \"delete this\" entries map packs include",
                 );
                 self.start_level
             };
-            if k == skills::LN {
+            if is_ln {
                 let (lo, hi) = self.goal.range_stars(rating);
-                ui.weak(format!("{lo:.2}–{hi:.2}★"));
+                ui.weak(format!("{rating:.2}★  ·  maps {lo:.2}–{hi:.2}★"));
             } else {
                 let (lo, hi) = self.goal.range(rating);
-                ui.weak(format!("MSD {lo:.1}–{hi:.1}"));
+                ui.weak(format!("{rating:.2}  ·  maps MSD {lo:.1}–{hi:.1}"));
             }
         });
         ui.horizontal(|ui| {
@@ -2144,19 +2233,19 @@ e.g. the \"delete this\" entries map packs include",
                 self.suggest_seed = self.suggest_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             }
         });
-        if k == skills::LN {
+        if is_ln {
             ui.weak(format!(
                 "Maps with at least {:.0}% long notes, by osu! star rating. Dan shows DanOverlay's LN Course dan where the map has one.",
                 self.settings.ln_skill_min
             ));
         }
-        if k == skills::SV {
+        if k == Some(skills::SV) {
             ui.weak(format!(
                 "Maps where at least {:.0}% of the notes are read during real SV (3+ speed changes within a second), by overall MSD (which ignores SV, so they play harder than their MSD). Keep \"Follow SV\" on in Skin & play or the SV won't show.",
                 self.settings.sv_skill_min
             ));
         }
-        if k == skills::MANIP {
+        if k == Some(skills::MANIP) {
             ui.weak("Mashable maps (mainly stream, jumpstream, handstream or technical) by overall MSD. Mash on purpose and aim for the middle of each pair: the results' Manip accuracy shows how well.");
         }
         ui.add_space(6.0);
@@ -2164,15 +2253,11 @@ e.g. the \"delete this\" entries map packs include",
             ui.label("Rate your library first (Library tab).");
             return;
         }
-        let (lo, hi) = if k == skills::LN {
+        let (lo, hi) = if is_ln {
             let r = if p.ln > 0.0 { p.ln } else { self.start_ln };
             self.goal.range_stars(r)
         } else {
-            let r = if p.rating(k) > 0.0 {
-                p.rating(k)
-            } else {
-                self.start_level
-            };
+            let r = if level > 0.0 { level } else { self.start_level };
             self.goal.range(r)
         };
         let hide_fillers = self.settings.hide_fillers;
@@ -2185,6 +2270,7 @@ e.g. the \"delete this\" entries map packs include",
         let list = skills::suggest(
             &self.rated,
             k,
+            kind,
             lo,
             hi,
             self.suggest_rates,
@@ -2196,7 +2282,7 @@ e.g. the \"delete this\" entries map packs include",
             &keep,
         );
         if list.is_empty() {
-            ui.label("No maps in your library fit. Try Use rates, another skillset, or rate more folders.");
+            ui.label("No maps in your library fit. Try Use rates, another skill or type (or Any), or rate more folders.");
             return;
         }
         let mut play_at: Option<(PathBuf, f64)> = None;
@@ -2207,7 +2293,11 @@ e.g. the \"delete this\" entries map packs include",
                 .spacing([14.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("");
-                    ui.strong(names[k]);
+                    ui.strong(match k {
+                        Some(k) if k == skills::LN => "LN ★".to_string(),
+                        Some(k) => names[k].to_string(),
+                        None => "MSD".to_string(),
+                    });
                     ui.strong("Rate");
                     ui.strong("Dan");
                     ui.strong("Map");
@@ -2218,7 +2308,7 @@ e.g. the \"delete this\" entries map packs include",
                             play_at = Some((r.map.path.clone(), s.rate));
                         }
                         let at_rate = (s.rate - 1.0).abs() > 1e-9;
-                        let star = if k == skills::LN { "★" } else { "" };
+                        let star = if is_ln { "★" } else { "" };
                         ui.label(if at_rate {
                             format!("≈{:.2}{star}", s.msd)
                         } else {
@@ -2231,7 +2321,7 @@ e.g. the \"delete this\" entries map packs include",
                             .ok()
                             .and_then(|d| {
                                 // LN: DanOverlay's LN Course dan where there is one.
-                                let ln = d.ln_course.clone().filter(|_| k == skills::LN);
+                                let ln = d.ln_course.clone().filter(|_| is_ln);
                                 ln.or_else(|| d.reform.clone())
                             })
                             .unwrap_or_default();
@@ -2445,6 +2535,11 @@ impl eframe::App for App {
                                     sv: None,
                                     sv_on: Some(p.follows_sv()),
                                     sv_ver: 0,
+                                    role: self
+                                        .rated
+                                        .iter()
+                                        .find(|m| m.map.path == p.chart.path)
+                                        .and_then(|m| m.result.as_ref().ok()?.primary_role.clone()),
                                     ssr: None,
                                 };
                                 let tx = self.score_tx.clone();

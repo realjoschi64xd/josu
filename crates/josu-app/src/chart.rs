@@ -135,16 +135,33 @@ impl Chart {
     }
 
     /// The chart sped up to `rate` (1.2 = 20 % faster): every time divided by
-    /// the rate, so it plays at that speed in real milliseconds.
+    /// the rate, so it plays at that speed in real milliseconds. Done on the
+    /// loaded chart, not the text, so nothing is rounded: SV that lands
+    /// exactly on a note (teleports, stops) stays exactly on it.
     pub fn load_rate(path: &Path, rate: f64) -> Result<Chart, String> {
+        let mut c = Chart::load_1x(path)?;
+        if (rate - 1.0).abs() > 1e-9 && rate > 0.0 {
+            for n in &mut c.notes {
+                n.start /= rate;
+                n.end = n.end.map(|e| e / rate);
+            }
+            for x in &mut c.specials {
+                x.time /= rate;
+                x.end = x.end.map(|e| e / rate);
+            }
+            for g in &mut c.scroll {
+                g.time /= rate;
+                g.pos /= rate;
+            }
+            c.bpm = (c.bpm.0 * rate, c.bpm.1 * rate, c.bpm.2 * rate);
+        }
+        Ok(c)
+    }
+
+    fn load_1x(path: &Path) -> Result<Chart, String> {
         let bytes =
             std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let text = String::from_utf8_lossy(&bytes);
-        let text = if (rate - 1.0).abs() > 1e-9 {
-            std::borrow::Cow::Owned(josu_core::rate::scale_osu(&text, rate))
-        } else {
-            text
-        };
         let text = text.trim_start_matches('\u{feff}');
         let mut section = "";
         let (mut keys, mut od, mut mode) = (0usize, 5.0f64, 0u32);
@@ -435,5 +452,36 @@ mod tests {
         let mut pts = vec![(0.0, -50.0, false), (0.0, 500.0, true)];
         let c = chart(scroll_curve(&mut pts, 1000.0));
         assert_eq!(c.pos(1000.0), 2000.0);
+    }
+
+    /// JOSU_TEST_DIR=folder of converted charts: at 0.8x every chart must
+    /// scroll the same as at 1x, just stretched in time.
+    #[test]
+    fn rate_keeps_scroll_shape() {
+        let Ok(dir) = std::env::var("JOSU_TEST_DIR") else {
+            return;
+        };
+        let mut worst: Vec<(f64, String)> = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let (Ok(a), Ok(b)) = (Chart::load_rate(&p, 1.0), Chart::load_rate(&p, 0.8)) else {
+                continue;
+            };
+            if a.scroll.len() < 3 {
+                continue;
+            }
+            let mut err: f64 = 0.0;
+            assert_eq!(a.notes.len(), b.notes.len());
+            for (na, nb) in a.notes.iter().zip(&b.notes) {
+                // Each note at 0.8x sits where it did at 1x, stretched by 1/0.8.
+                err = err.max((a.pos(na.start) / 0.8 - b.pos(nb.start)).abs());
+            }
+            worst.push((err, format!("{} ({} segs)", p.display(), a.scroll.len())));
+        }
+        worst.sort_by(|x, y| y.0.total_cmp(&x.0));
+        for w in worst.iter().take(3) {
+            eprintln!("{:10.3} ms  {}", w.0, w.1);
+        }
+        assert!(worst.first().is_none_or(|w| w.0 < 0.01), "{worst:?}");
     }
 }
