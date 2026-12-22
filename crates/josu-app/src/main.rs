@@ -53,6 +53,8 @@ struct Settings {
     /// Hide filler difficulties packs ship so they show in the song list
     /// ("delete this", a handful of notes over the whole audio).
     hide_fillers: bool,
+    /// Skills: leave vibro maps out of the suggestions.
+    hide_vibro: bool,
     /// Library: only maps whose share of long notes (%) is in this range.
     ln_min: f64,
     ln_max: f64,
@@ -103,6 +105,7 @@ impl Default for Settings {
             rate_on_start: true,
             rate_pitch: false,
             hide_fillers: true,
+            hide_vibro: true,
             ln_min: 0.0,
             ln_max: 100.0,
             ln_skill_min: 40.0,
@@ -1978,6 +1981,14 @@ e.g. the \"delete this\" entries map packs include",
                     );
                     ui.label(if p.counted > 0 && k == weakest {
                         egui::RichText::new("weakest").weak()
+                    } else if p.counted > 0 && p.skill_maps[k] < skills::SKILL_MIN_MAPS {
+                        // Low because it's hardly been tested.
+                        egui::RichText::new(match p.skill_maps[k] {
+                            0 => "no maps yet".to_string(),
+                            1 => "only 1 map".to_string(),
+                            n => format!("only {n} maps"),
+                        })
+                        .weak()
                     } else {
                         egui::RichText::new("")
                     });
@@ -2144,6 +2155,8 @@ e.g. the \"delete this\" entries map packs include",
         }
         self.type_pick = kind;
         let is_ln = k == Some(skills::LN);
+        let is_sv = k == Some(skills::SV);
+        let sv_lift = if is_sv { p.sv_lift() } else { None };
         let level = p.level(k, kind);
         ui.horizontal(|ui| {
             let rating = if level > 0.0 {
@@ -2181,13 +2194,36 @@ e.g. the \"delete this\" entries map packs include",
                 ui.weak(format!("{rating:.2}★  ·  maps {lo:.2}–{hi:.2}★"));
             } else {
                 let (lo, hi) = self.goal.range(rating);
-                ui.weak(format!("{rating:.2}  ·  maps MSD {lo:.1}–{hi:.1}"));
+                ui.weak(match sv_lift {
+                    Some((most, up)) => format!(
+                        "{rating:.2}  ·  maps MSD {:.1}–{:.1} up to {:.0}% SV, {lo:.1}–{hi:.1} above that",
+                        lo + up,
+                        hi + up,
+                        most * 100.0
+                    ),
+                    None => format!("{rating:.2}  ·  maps MSD {lo:.1}–{hi:.1}"),
+                })
+                .on_hover_text(if is_sv {
+                    "MSD ignores SV, so your SV rating is lower than what your hands can do. Maps with no more SV than you've already played at 90%+ (Wife3 J4) are suggested a bit harder: halfway to your overall rating, at most 2 MSD."
+                } else {
+                    self.goal.help()
+                });
             }
         });
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.suggest_rates, "Use rates")
-                .on_hover_text("Also offer maps at 0.8x-1.5x when that brings them into range (MSD at a rate is estimated here; Rates… shows the exact value)");
+                .on_hover_text("Also offer maps at 0.8x-1.5x (SV maps and jackspeed from 0.5x: slowed down, SV stays SV and jacks stay jacks) when that brings them into range (MSD at a rate is estimated here; Rates… shows the exact value)");
             ui.checkbox(&mut self.hide_played, "Hide maps I've played");
+            if ui
+                .checkbox(&mut self.settings.hide_vibro, "Hide vibro")
+                .on_hover_text(format!(
+                    "Leave out maps where 10% or more of the notes are in runs of 6+ on one key with less than {:.0} ms between them (143 BPM 1/4 jacks), at the rate they're suggested at",
+                    josu_core::osu::VIBRO_MS
+                ))
+                .changed()
+            {
+                let _ = self.settings.save();
+            }
             if ui.button("🔀 Other maps").clicked() {
                 self.suggest_seed = self.suggest_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             }
@@ -2238,6 +2274,8 @@ e.g. the \"delete this\" entries map packs include",
             20,
             self.settings.ln_skill_min / 100.0,
             self.settings.sv_skill_min / 100.0,
+            sv_lift,
+            !self.settings.hide_vibro,
             &keep,
         );
         if list.is_empty() {
@@ -2289,8 +2327,12 @@ e.g. the \"delete this\" entries map packs include",
                         } else {
                             dan
                         });
+                        let sv = match r.map.sv {
+                            Some(v) if is_sv => format!("{:.0}% SV  ·  ", v * 100.0),
+                            _ => String::new(),
+                        };
                         ui.label(format!(
-                            "{} - {} [{}]",
+                            "{sv}{} - {} [{}]",
                             r.map.artist, r.map.title, r.map.version
                         ));
                         ui.end_row();

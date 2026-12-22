@@ -23,6 +23,15 @@ pub const MANIP: usize = 7;
 pub const LN: usize = 8;
 /// Skill index of SV (maps whose scroll speed changes a lot).
 pub const SV: usize = 9;
+/// Wife3 J4 % from which you handled a map's SV well.
+pub const SV_WIFE: f64 = 90.0;
+/// Skill index of jackspeed.
+pub const JACKSPEED: usize = 4;
+/// A skillset can be called your weakest once you've played this many maps
+/// that are mainly it: before that it's low because it's hardly been tested.
+pub const SKILL_MIN_MAPS: usize = 5;
+/// SV suggestions go at most this much MSD above your SV rating's range.
+const SV_LIFT_MAX: f64 = 2.0;
 /// The four map types, by DanOverlay's name (`primary_role`) and ours.
 pub const TYPES: [(&str, &str); 4] = [
     ("jack", "Jack"),
@@ -231,6 +240,8 @@ pub fn aggregate(v: &[f64]) -> f64 {
 pub struct Profile {
     pub overall: f64,
     pub skills: [f64; 7],
+    /// How many maps you've played that are mainly each skillset.
+    pub skill_maps: [usize; 7],
     /// Plays that count, and plays left out for manip.
     pub counted: usize,
     pub manip_skipped: usize,
@@ -252,6 +263,8 @@ pub struct Profile {
     /// how many such plays; the SV share it used.
     pub sv: f64,
     pub sv_plays: usize,
+    /// The heaviest SV share (0-1) you've played well ([`SV_WIFE`]).
+    pub sv_ok: f64,
     /// Your rating per map type ([`TYPES`]), from your plays on maps with that
     /// role (overall score rating, best per map; 0 until [`TYPE_MIN_MAPS`]),
     /// and how many such maps.
@@ -281,6 +294,14 @@ impl Profile {
             let b = best.entry(s.path.as_path()).or_insert([0.0; 8]);
             for i in 0..8 {
                 b[i] = b[i].max(v[i]);
+            }
+        }
+        for b in best.values() {
+            let top = b[1..].iter().cloned().fold(0.0, f64::max);
+            for k in 0..7 {
+                if b[k + 1] > 0.0 && b[k + 1] >= top * MAINLY {
+                    p.skill_maps[k] += 1;
+                }
             }
         }
         let mut manip_best: HashMap<&Path, f64> = HashMap::new();
@@ -319,6 +340,9 @@ impl Profile {
             if let (Some(sv), Some(v), true) = (s.sv, s.ssr, s.counts() && s.sv_on != Some(false)) {
                 if sv * 100.0 >= sv_min {
                     p.sv_plays += 1;
+                    if s.wife >= SV_WIFE {
+                        p.sv_ok = p.sv_ok.max(sv);
+                    }
                     let b = sv_best.entry(s.path.as_path()).or_insert(0.0);
                     *b = b.max(v[0]);
                 }
@@ -353,12 +377,15 @@ impl Profile {
         p
     }
 
-    /// The skillset you're weakest in (of those you have any plays for).
+    /// The skillset you're weakest in, of those you've played enough maps of
+    /// ([`SKILL_MIN_MAPS`]); of all you have any plays for when there's none.
     pub fn weakest(&self) -> usize {
-        (0..7)
-            .filter(|&k| self.skills[k] > 0.0)
-            .min_by(|&a, &b| self.skills[a].total_cmp(&self.skills[b]))
-            .unwrap_or(0)
+        let lowest = |min_maps: usize| {
+            (0..7)
+                .filter(|&k| self.skills[k] > 0.0 && self.skill_maps[k] >= min_maps)
+                .min_by(|&a, &b| self.skills[a].total_cmp(&self.skills[b]))
+        };
+        lowest(SKILL_MIN_MAPS).or_else(|| lowest(0)).unwrap_or(0)
     }
 
     /// Your rating in skill `k`: 0-6 the skillsets, [`MANIP`] manip.
@@ -372,6 +399,15 @@ impl Profile {
         } else {
             self.skills[k]
         }
+    }
+
+    /// SV suggestions: MSD ignores SV, so SV plays rate below what your hands
+    /// can do. Maps with no more SV than you already play well are suggested
+    /// this much harder: half the way to your overall rating, 2 MSD at most.
+    /// Gives (heaviest SV share it applies to, MSD to add).
+    pub fn sv_lift(&self) -> Option<(f64, f64)> {
+        let up = ((self.overall - self.sv) / 2.0).min(SV_LIFT_MAX);
+        (self.sv > 0.0 && self.sv_ok > 0.0 && up > 0.05).then_some((self.sv_ok, up))
     }
 
     /// Your level for a skill and/or map type ([`TYPES`]) pick: the skill's
@@ -475,10 +511,39 @@ pub fn map_skill_ln(r: &Rated, k: Option<usize>, ln_min: f64, sv_min: f64) -> Op
     Some((get(k), top))
 }
 
+/// A map is mainly a skillset when that one is at least this share of its
+/// highest.
+const MAINLY: f64 = 0.92;
+
+/// How many times its 1.0x MSD a map has at `rate`, measured with MinaCalc:
+/// jackspeed grows in step with the rate (0.49 at 0.5x, 0.80 at 0.8x), the
+/// overall MSD of SV maps a bit slower (0.54 at 0.5x, 0.83 at 0.8x, 1.16 at
+/// 1.2x, 1.39 at 1.5x). 8 in 10 maps are within about 7 %.
+fn msd_at(rate: f64, sv: bool) -> f64 {
+    let slope = match (sv, rate < 1.0) {
+        (false, _) => 1.0,
+        (true, true) => 0.9,
+        (true, false) => 0.8,
+    };
+    1.0 + (rate - 1.0) * slope
+}
+
+/// The rate closest to 1.0x (in steps of 0.05, 0.5x-1.5x) that brings an SV
+/// or jackspeed map of `v` MSD into `lo..=hi`, or None. These may be slowed
+/// down more than others, but never more than they have to be.
+fn gentle_rate(v: f64, lo: f64, hi: f64, sv: bool) -> Option<f64> {
+    let step = if v > hi { -1.0 } else { 1.0 };
+    (0..=10)
+        .map(|i| (20.0 + step * i as f64) / 20.0)
+        .find(|&r| (lo..=hi).contains(&(v * msd_at(r, sv))))
+}
+
 /// Up to `n` maps that are mostly skill `k` (None = any) and of type `kind`
 /// ([`TYPES`], None = any) with an MSD in `lo..=hi` in that skill, picked at random by `seed`. With `rates`, maps outside the range are
-/// offered at the rate (0.8x-1.5x) that brings them into it; MSD grows about
-/// in step with the rate, so that MSD is an estimate.
+/// offered at the rate (0.8x-1.5x, SV and jackspeed from 0.5x) that brings them into it; MSD grows about
+/// in step with the rate, so that MSD is an estimate. `sv_lift` raises the
+/// range for maps with little enough SV ([`Profile::sv_lift`]). Without
+/// `vibro`, maps that are vibro at the rate they'd be played at are left out.
 #[allow(clippy::too_many_arguments)]
 pub fn suggest(
     rated: &[Rated],
@@ -492,8 +557,13 @@ pub fn suggest(
     n: usize,
     ln_min: f64,
     sv_min: f64,
+    sv_lift: Option<(f64, f64)>,
+    vibro: bool,
     keep: &dyn Fn(&Rated) -> bool,
 ) -> Vec<Suggestion> {
+    // Few of these are near most players' level, but slowed down they do the
+    // job: SV stays, and jacks stay jacks.
+    let gentle = matches!(k, Some(SV | JACKSPEED));
     let mut out: Vec<Suggestion> = Vec::new();
     // The same difficulty in several places (stable and lazer) once.
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
@@ -523,20 +593,34 @@ pub fn suggest(
             continue;
         };
         // The map must be mainly this skillset, not just have some of it.
-        if v <= 0.0 || v < top * 0.92 {
+        if v <= 0.0 || v < top * MAINLY {
             continue;
         }
+        let up = match sv_lift {
+            Some((most, up)) if r.map.sv.unwrap_or(0.0) as f64 <= most + 1e-6 => up,
+            _ => 0.0,
+        };
+        let (lo, hi) = (lo + up, hi + up);
+        let fits = |rate: f64| vibro || !m.is_vibro(rate);
         if (lo..=hi).contains(&v) {
+            if !fits(1.0) {
+                continue;
+            }
             out.push(Suggestion {
                 idx,
                 rate: 1.0,
                 msd: v,
             });
         } else if rates {
-            let want = (lo + hi) / 2.0 / v;
-            let rate = ((want * 20.0).round() / 20.0).clamp(0.8, 1.5);
-            let est = v * rate;
-            if (rate - 1.0).abs() > 1e-9 && (lo..=hi).contains(&est) {
+            let (rate, est) = if gentle {
+                let rate = gentle_rate(v, lo, hi, k == Some(SV)).unwrap_or(1.0);
+                (rate, v * msd_at(rate, k == Some(SV)))
+            } else {
+                let want = (lo + hi) / 2.0 / v;
+                let rate = ((want * 20.0).round() / 20.0).clamp(0.8, 1.5);
+                (rate, v * rate)
+            };
+            if (rate - 1.0).abs() > 1e-9 && fits(rate) && (lo..=hi).contains(&est) {
                 out.push(Suggestion {
                     idx,
                     rate,
@@ -545,15 +629,22 @@ pub fn suggest(
             }
         }
     }
-    // Shuffle (xorshift), maps at 1.0x first.
+    // Shuffle (xorshift), maps at 1.0x first; SV and jackspeed in groups by how far
+    // from 1.0x they are, so the heavily slowed ones only fill up the list.
     let mut x = seed | 1;
-    let mut keyed: Vec<(bool, u64, Suggestion)> = out
+    let mut keyed: Vec<(i32, u64, Suggestion)> = out
         .into_iter()
         .map(|s| {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            ((s.rate - 1.0).abs() > 1e-9, x, s)
+            let off = (s.rate - 1.0).abs();
+            let group = if gentle {
+                (off / 0.15 - 1e-9).ceil() as i32
+            } else {
+                (off > 1e-9) as i32
+            };
+            (group, x, s)
         })
         .collect();
     keyed.sort_by_key(|(r, k, _)| (*r, *k));
@@ -679,6 +770,28 @@ mod tests {
         let p = Profile::from_scores(&scores, 40.0, 20.0);
         assert_eq!(p.sv_plays, 2);
         assert!(p.sv > 0.0 && p.rating(SV) == p.sv);
+        // Rates: no slower than needed, and never below 0.5x.
+        assert_eq!(gentle_rate(10.0, 9.0, 11.0, true), Some(1.0));
+        assert_eq!(gentle_rate(12.0, 9.0, 11.0, true), Some(0.9));
+        assert_eq!(gentle_rate(19.0, 9.5, 11.0, true), Some(0.5));
+        assert_eq!(gentle_rate(25.0, 9.5, 11.0, true), None);
+        assert_eq!(gentle_rate(20.0, 9.5, 11.0, false), Some(0.55));
+        assert_eq!(gentle_rate(8.0, 9.0, 11.0, true), Some(1.2));
+        // Harder maps only up to the SV played well, and no more than 2 MSD.
+        let mut p = Profile {
+            overall: 14.0,
+            sv: 9.0,
+            sv_ok: 0.6,
+            ..Default::default()
+        };
+        assert_eq!(p.sv_lift(), Some((0.6, 2.0)));
+        p.sv = 13.0;
+        assert_eq!(p.sv_lift(), Some((0.6, 0.5)));
+        p.sv = 14.5;
+        assert_eq!(p.sv_lift(), None);
+        p.sv = 9.0;
+        p.sv_ok = 0.0;
+        assert_eq!(p.sv_lift(), None);
     }
 
     #[test]
@@ -730,6 +843,18 @@ mod tests {
         assert_eq!(p.type_maps, [3, 1, 0, 0]);
         assert!(p.types[0] > 10.0);
         assert_eq!(p.types[1..], [0.0; 3]); // too few maps
+    }
+
+    #[test]
+    fn weakest_needs_enough_maps() {
+        let mut p = Profile {
+            skills: [15.0, 14.0, 13.0, 16.0, 8.0, 9.0, 14.5],
+            skill_maps: [15, 24, 2, 40, 3, 1, 40],
+            ..Default::default()
+        };
+        assert_eq!(p.weakest(), 1); // not jackspeed, from 3 maps
+        p.skill_maps = [1; 7];
+        assert_eq!(p.weakest(), JACKSPEED);
     }
 
     #[test]

@@ -31,11 +31,25 @@ pub struct MapInfo {
     /// Which SV measure `sv` came from ([`SV_VER`]).
     #[serde(default)]
     pub sv_ver: u8,
+    /// How fast the map's long one-key runs are, in ms between notes (see
+    /// `run_gap`; 1000 = none). None in scan caches from before it was
+    /// measured.
+    #[serde(default)]
+    pub run_gap: Option<f32>,
 }
+
+/// One-key runs with less than this many ms between notes are vibro: too
+/// fast to tap (143 BPM 1/4 jacks), so they're shaken.
+pub const VIBRO_MS: f64 = 105.0;
 
 impl MapInfo {
     pub fn is_mania(&self) -> bool {
         self.mode == 3
+    }
+
+    /// The map is vibro at this rate.
+    pub fn is_vibro(&self, rate: f64) -> bool {
+        self.run_gap.is_some_and(|g| g as f64 / rate < VIBRO_MS)
     }
 
     pub fn display_name(&self) -> String {
@@ -82,11 +96,13 @@ pub fn parse(path: PathBuf, text: &str) -> MapInfo {
         source: None,
         sv: None,
         sv_ver: 0,
+        run_gap: None,
     };
     // time, beat length, uninherited
     let mut points: Vec<(f64, f64, bool)> = Vec::new();
     let mut josu_scroll: Vec<(f64, f64)> = Vec::new();
     let mut times: Vec<f64> = Vec::new();
+    let mut xs: Vec<(f64, f64)> = Vec::new();
     let mut section = "";
     for raw in text.lines() {
         let line = raw.trim();
@@ -118,6 +134,10 @@ pub fn parse(path: PathBuf, text: &str) -> MapInfo {
                     .and_then(|t| t.trim().parse::<f64>().ok())
                 {
                     times.push(t);
+                    let x = line.split(',').next().map(|x| x.trim().parse::<f64>());
+                    if let Some(Ok(x)) = x {
+                        xs.push((x, t));
+                    }
                 }
             }
             continue;
@@ -161,8 +181,38 @@ pub fn parse(path: PathBuf, text: &str) -> MapInfo {
     if info.mode == 3 {
         info.sv = Some(sv_share(&mut points, &josu_scroll, &mut times));
         info.sv_ver = SV_VER;
+        info.run_gap = Some(run_gap(&xs, info.keys));
     }
     info
+}
+
+/// The gap (ms) that at least 10 % of the notes keep up in runs of 6 or more
+/// on one key: every step of such a run is this fast or faster. `notes` are
+/// (x, time). 1000 when there are no such runs.
+fn run_gap(notes: &[(f64, f64)], keys: u8) -> f32 {
+    const RUN: usize = 6;
+    const NONE: f64 = 1000.0;
+    let n = keys.max(1) as usize;
+    let mut cols: Vec<Vec<f64>> = vec![Vec::new(); n];
+    for &(x, t) in notes {
+        let c = (x * n as f64 / 512.0).floor().clamp(0.0, (n - 1) as f64);
+        cols[c as usize].push(t);
+    }
+    let mut gaps: Vec<f64> = Vec::with_capacity(notes.len());
+    for c in &mut cols {
+        c.sort_by(f64::total_cmp);
+        // Each note: the best of the runs it's part of.
+        let mut best = vec![NONE; c.len()];
+        for (i, w) in c.windows(RUN).enumerate() {
+            let slowest = w.windows(2).map(|p| p[1] - p[0]).fold(0.0, f64::max);
+            for b in &mut best[i..i + RUN] {
+                *b = b.min(slowest);
+            }
+        }
+        gaps.extend(best);
+    }
+    gaps.sort_by(f64::total_cmp);
+    gaps.get(gaps.len() / 10).map_or(NONE, |g| *g) as f32
 }
 
 /// Version of the SV measure; scan caches and saved plays with another one
@@ -304,6 +354,31 @@ mod tests {
             "[General]\nMode: 3\n\n[Difficulty]\nCircleSize:4\n\n[TimingPoints]\n{timing}\n[HitObjects]\n{hits}"
         );
         parse(PathBuf::from("x.osu"), &text).sv.unwrap()
+    }
+
+    #[test]
+    fn vibro_by_one_key_runs() {
+        let map = |gap: usize, cols: &[usize]| {
+            let hits: String = (0..60)
+                .map(|i| {
+                    let x = 64 + 128 * cols[i % cols.len()];
+                    format!("{x},192,{},1,0,0:0:0:0:\n", 1000 + gap * i)
+                })
+                .collect();
+            let text = format!(
+                "[General]\nMode: 3\n\n[Difficulty]\nCircleSize:4\n\n[TimingPoints]\n0,500,4,1,0,100,1,0\n[HitObjects]\n{hits}"
+            );
+            parse(PathBuf::from("x.osu"), &text)
+        };
+        let jacks = map(80, &[1]);
+        assert_eq!(jacks.run_gap, Some(80.0));
+        // Slowed down enough, vibro is just jacks; and the other way round.
+        assert!(jacks.is_vibro(1.0) && !jacks.is_vibro(0.75));
+        let slow = map(130, &[1]);
+        assert!(!slow.is_vibro(1.0) && slow.is_vibro(1.3));
+        // Fast streams and doubled notes aren't.
+        assert!(!map(40, &[0, 1, 2, 3]).is_vibro(1.0));
+        assert!(!map(80, &[0, 0, 2, 2]).is_vibro(1.0));
     }
 
     #[test]
