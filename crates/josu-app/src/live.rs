@@ -75,8 +75,52 @@ pub struct PlayState {
 pub struct Snapshot {
     pub screen: Screen,
     pub player: String,
-    pub map: Option<MapState>,
+    pub map: Option<Arc<MapState>>,
     pub play: Option<PlayState>,
+    /// For live pp.
+    pub pp: Option<Arc<PpMap>>,
+}
+
+/// The map as rosu-pp needs it.
+pub struct PpMap {
+    pub beatmap: rosu_pp::Beatmap,
+    pub attrs: rosu_pp::any::DifficultyAttributes,
+}
+
+impl PpMap {
+    fn set(p: rosu_pp::Performance<'_>, c: [u32; 6]) -> f64 {
+        p.lazer(false)
+            .n_geki(c[0])
+            .n300(c[1])
+            .n_katu(c[2])
+            .n100(c[3])
+            .n50(c[4])
+            .misses(c[5])
+            .calculate()
+            .pp()
+    }
+
+    /// pp so far (the part played so far, as if the map ended there), and pp
+    /// if the rest is all MAX and the misses had been 300s.
+    fn pp(&self, c: [u32; 6], total: u32) -> (f64, f64) {
+        let judged: u32 = c.iter().sum();
+        let now = if judged > 0 {
+            Self::set(
+                rosu_pp::Performance::new(&self.beatmap).passed_objects(judged),
+                c,
+            )
+        } else {
+            0.0
+        };
+        let mut fc = c;
+        fc[1] += fc[5];
+        fc[5] = 0;
+        fc[0] += total.saturating_sub(judged);
+        (
+            now,
+            Self::set(rosu_pp::Performance::new(self.attrs.clone()), fc),
+        )
+    }
 }
 
 fn now_ms() -> u64 {
@@ -107,24 +151,72 @@ pub fn score(counts: &[u32; 6], total: u32) -> u64 {
     (1_000_000.0 * got / (total as f64 * 320.0)).round() as u64
 }
 
-#[derive(Default)]
+/// The latest snapshot, and the JSON made from it. josu's window only leaves
+/// snapshots here; the JSON and pp are worked out on a client's own thread
+/// when it asks, so they cost the player nothing.
 struct Shared {
+    /// The snapshot, its number and when it was taken.
+    snap: Mutex<(Arc<Snapshot>, u64, u64)>,
+    json: Mutex<Rendered>,
+}
+
+#[derive(Default)]
+struct Rendered {
+    of: Option<u64>,
     v1: String,
     v2: Value,
-    /// The clock is moving (playing), so the snapshot's own timestamp holds.
-    playing: bool,
-    files: Files,
+    /// pp by the map and judgements it was worked out for.
+    pp: Option<(Arc<PpMap>, [u32; 6], (f64, f64))>,
 }
 
 impl Shared {
-    /// The v2 JSON; off the play screen nothing moves, so it is stamped now.
-    fn v2_now(&self) -> String {
-        if self.playing {
-            return self.v2.to_string();
+    /// (v1, v2, the map's files) for the latest snapshot.
+    fn get(&self) -> Option<(String, String, Files)> {
+        // The JSON first, so two clients can't put an older one back.
+        let mut r = self.json.lock().ok()?;
+        let (snap, num, at) = self.snap.lock().ok()?.clone();
+        if r.of != Some(num) {
+            let mut s = Snapshot {
+                screen: snap.screen,
+                player: snap.player.clone(),
+                map: snap.map.clone(),
+                play: snap.play.clone(),
+                pp: None,
+            };
+            if let (Some(p), Some(m)) = (s.play.as_mut(), &snap.pp) {
+                let known =
+                    r.pp.as_ref()
+                        .filter(|(k, c, _)| Arc::ptr_eq(k, m) && *c == p.counts);
+                let pp = match known {
+                    Some((_, _, pp)) => *pp,
+                    None => {
+                        let total = s.map.as_ref().map_or(0, |m| m.notes);
+                        let pp = m.pp(p.counts, total);
+                        r.pp = Some((m.clone(), p.counts, pp));
+                        pp
+                    }
+                };
+                (p.pp, p.pp_fc) = pp;
+            }
+            r.v1 = v1(&s).to_string();
+            r.v2 = v2(&s);
+            r.v2["sampleUtcMs"] = json!(at);
+            r.of = Some(num);
         }
-        let mut v = self.v2.clone();
-        v["sampleUtcMs"] = json!(now_ms());
-        v.to_string()
+        if snap.screen != Screen::Playing {
+            // Nothing moves off the play screen, so it holds for now.
+            r.v2["sampleUtcMs"] = json!(now_ms());
+        }
+        let files = snap
+            .map
+            .as_ref()
+            .map(|m| Files {
+                osu: Some(m.path.clone()),
+                background: m.background.clone(),
+                audio: m.audio.clone(),
+            })
+            .unwrap_or_default();
+        Some((r.v1.clone(), r.v2.to_string(), files))
     }
 }
 
@@ -136,12 +228,12 @@ struct Files {
 }
 
 pub struct Live {
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<Shared>,
     /// The ports being served, or why none could be opened.
     status: Arc<Mutex<Result<Vec<u16>, String>>>,
 }
 
-fn serve_on(l: TcpListener, shared: Arc<Mutex<Shared>>) {
+fn serve_on(l: TcpListener, shared: Arc<Shared>) {
     std::thread::spawn(move || {
         for stream in l.incoming().flatten() {
             let s = shared.clone();
@@ -154,7 +246,17 @@ fn serve_on(l: TcpListener, shared: Arc<Mutex<Shared>>) {
 
 impl Live {
     pub fn start() -> Live {
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let first = Snapshot {
+            screen: Screen::Library,
+            player: String::new(),
+            map: None,
+            play: None,
+            pp: None,
+        };
+        let shared = Arc::new(Shared {
+            snap: Mutex::new((Arc::new(first), 0, now_ms())),
+            json: Mutex::default(),
+        });
         let mut status = Err("no free port".to_string());
         for port in PORT..PORT + 10 {
             match TcpListener::bind(("127.0.0.1", port)) {
@@ -185,14 +287,7 @@ impl Live {
                 }
             });
         }
-        let live = Live { shared, status };
-        live.update(&Snapshot {
-            screen: Screen::Library,
-            player: String::new(),
-            map: None,
-            play: None,
-        });
-        live
+        Live { shared, status }
     }
 
     /// The ports being served (24050 first when josu has it).
@@ -203,23 +298,10 @@ impl Live {
             .unwrap_or_else(|_| Err("stopped".into()))
     }
 
-    pub fn update(&self, snap: &Snapshot) {
-        let v1 = v1(snap).to_string();
-        let v2 = v2(snap);
-        let files = snap
-            .map
-            .as_ref()
-            .map(|m| Files {
-                osu: Some(m.path.clone()),
-                background: m.background.clone(),
-                audio: m.audio.clone(),
-            })
-            .unwrap_or_default();
-        if let Ok(mut s) = self.shared.lock() {
-            s.v1 = v1;
-            s.v2 = v2;
-            s.playing = snap.screen == Screen::Playing;
-            s.files = files;
+    pub fn update(&self, snap: Snapshot) {
+        let snap = Arc::new(snap);
+        if let Ok(mut s) = self.shared.snap.lock() {
+            *s = (snap, s.1 + 1, now_ms());
         }
     }
 }
@@ -468,7 +550,7 @@ fn v2(s: &Snapshot) -> Value {
 
 // ------------------------------------------------------------------ server
 
-fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     // Look at the request without consuming it, so a websocket handshake
     // can still be read by tungstenite.
@@ -504,15 +586,15 @@ fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::Result<
         ws.get_mut()
             .set_read_timeout(Some(Duration::from_millis(1)))?;
         loop {
-            let msg = match shared.lock() {
-                Ok(s) => {
+            let msg = match shared.get() {
+                Some((j1, j2, _)) => {
                     if v2 {
-                        s.v2_now()
+                        j2
                     } else {
-                        s.v1.clone()
+                        j1
                     }
                 }
-                Err(_) => return Ok(()),
+                None => return Ok(()),
             };
             if ws.send(tungstenite::Message::text(msg)).is_err() {
                 return Ok(());
@@ -538,9 +620,8 @@ fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::Result<
     }
     // Plain HTTP: consume the request first.
     let _ = stream.read(&mut buf);
-    let (v1, v2, files) = match shared.lock() {
-        Ok(s) => (s.v1.clone(), s.v2_now(), s.files.clone()),
-        Err(_) => return Ok(()),
+    let Some((v1, v2, files)) = shared.get() else {
+        return Ok(());
     };
     let file = |p: &Option<PathBuf>| p.as_ref().and_then(|p| std::fs::read(p).ok());
     let (status, ctype, body): (&str, &str, Vec<u8>) = match path.as_str() {
@@ -617,4 +698,45 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_is_made_when_asked() {
+        let map = |title: &str| {
+            Some(Arc::new(MapState {
+                title: title.into(),
+                ..Default::default()
+            }))
+        };
+        let snap = |screen, title: &str, time_ms| Snapshot {
+            screen,
+            player: "josu".into(),
+            map: map(title),
+            play: Some(PlayState {
+                time_ms,
+                ..Default::default()
+            }),
+            pp: None,
+        };
+        let shared = Arc::new(Shared {
+            snap: Mutex::new((Arc::new(snap(Screen::Playing, "one", 5.0)), 0, 77)),
+            json: Mutex::default(),
+        });
+        let live = Live {
+            shared: shared.clone(),
+            status: Arc::new(Mutex::new(Ok(vec![]))),
+        };
+        let v2 = || serde_json::from_str::<Value>(&shared.get().unwrap().1).unwrap();
+        // While playing it carries the moment the snapshot was taken.
+        assert_eq!(v2()["sampleUtcMs"], 77);
+        assert_eq!(v2()["beatmap"]["title"], "one");
+        live.update(snap(Screen::Results, "two", 9.0));
+        assert_eq!(v2()["beatmap"]["title"], "two");
+        assert_eq!(v2()["state"]["name"], "resultScreen");
+        assert_ne!(v2()["sampleUtcMs"], 77);
+    }
 }

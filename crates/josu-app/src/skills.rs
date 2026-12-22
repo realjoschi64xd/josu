@@ -23,11 +23,10 @@ pub const MANIP: usize = 7;
 pub const LN: usize = 8;
 /// Skill index of SV (maps whose scroll speed changes a lot).
 pub const SV: usize = 9;
-/// The four map types, by DanOverlay's name (`primary_role`) and ours. Its
-/// "speed" is streams.
+/// The four map types, by DanOverlay's name (`primary_role`) and ours.
 pub const TYPES: [(&str, &str); 4] = [
     ("jack", "Jack"),
-    ("speed", "Stream"),
+    ("speed", "Speed"),
     ("tech", "Tech"),
     ("stamina", "Stamina"),
 ];

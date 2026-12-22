@@ -181,7 +181,10 @@ pub fn run(opts: &Options, on_event: &(dyn Fn(Event) + Sync), cancel: &AtomicBoo
                 .map(|part| {
                     s.spawn(move || {
                         part.iter()
-                            .map(|&i| (i, stars::osu_stars(&maps_ref[i].path)))
+                            .map(|&i| {
+                                crate::pause::wait();
+                                (i, stars::osu_stars(&maps_ref[i].path))
+                            })
                             .collect::<Vec<_>>()
                     })
                 })
@@ -238,6 +241,7 @@ pub fn run(opts: &Options, on_event: &(dyn Fn(Event) + Sync), cancel: &AtomicBoo
                         }
                     };
                     while !cancel.load(Ordering::Relaxed) {
+                        crate::pause::wait();
                         let Some(i) = queue.lock().unwrap().next() else {
                             break;
                         };

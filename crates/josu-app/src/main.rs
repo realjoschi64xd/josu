@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 mod chart;
+mod keys;
 mod live;
 mod play;
 mod realm;
@@ -73,6 +74,8 @@ struct Settings {
     /// Play Etterna-only objects (mines, fakes, lifts) in charts that have them.
     allow_special: bool,
     volume: f32,
+    /// Borderless fullscreen (F11).
+    fullscreen: bool,
     skin: String,
     /// Follow the map's BPM changes and SV.
     sv: bool,
@@ -112,6 +115,7 @@ impl Default for Settings {
             auto_offset: true,
             allow_special: false,
             volume: 0.6,
+            fullscreen: false,
             skin: "josu".into(),
             sv: true,
             rules: "osu".into(),
@@ -402,6 +406,8 @@ fn filter_combo(
 struct App {
     tab: Tab,
     settings: Settings,
+    /// What the window was last told to be.
+    fullscreen: bool,
     settings_msg: String,
     rated: Vec<Rated>,
     summary: Vec<(String, usize)>,
@@ -426,11 +432,8 @@ struct App {
     lazer_files: Vec<(PathBuf, Result<realm::LazerFiles, String>)>,
     /// tosu-compatible live data for overlays.
     live: live::Live,
-    live_map: Option<live::MapState>,
-    live_attrs: Option<rosu_pp::any::DifficultyAttributes>,
-    live_beatmap: Option<rosu_pp::Beatmap>,
-    /// pp so far, cached by the judgements it was computed for.
-    live_pp: ([u32; 6], f64),
+    live_map: Option<Arc<live::MapState>>,
+    live_pp: Option<Arc<live::PpMap>>,
     live_sent: std::time::Instant,
     skin: skin::Skin,
     textures: skin::Textures,
@@ -517,6 +520,7 @@ impl App {
                 Tab::Library
             },
             settings,
+            fullscreen: false,
             settings_msg: if first_run {
                 "Welcome! Check the folders josu found, add any that are missing, then press Save & rate.".into()
             } else {
@@ -543,9 +547,7 @@ impl App {
             lazer_files: Vec::new(),
             live: live::Live::start(),
             live_map: None,
-            live_attrs: None,
-            live_beatmap: None,
-            live_pp: ([0; 6], 0.0),
+            live_pp: None,
             live_sent: std::time::Instant::now(),
             skin: skin::Skin::default(),
             textures: skin::Textures::default(),
@@ -1544,7 +1546,7 @@ e.g. the \"delete this\" entries map packs include",
             .and_then(|r| r.result.as_ref().ok())
             .and_then(batch::osu_stars)
             .unwrap_or(0.0);
-        self.live_map = Some(live::MapState {
+        let mut map = live::MapState {
             path: chart.path.clone(),
             background,
             audio: audio.clone(),
@@ -1563,18 +1565,17 @@ e.g. the \"delete this\" entries map packs include",
             last_ms: chart.last_time(),
             notes: chart.notes.len() as u32,
             holds: chart.notes.iter().filter(|n| n.end.is_some()).count() as u32,
-        });
-        self.live_beatmap = rosu_pp::Beatmap::from_path(&chart.path).ok();
-        self.live_attrs = self
-            .live_beatmap
-            .as_ref()
-            .map(|m| rosu_pp::Difficulty::new().calculate(m));
-        self.live_pp = ([0; 6], 0.0);
-        if let (Some(m), Some(a)) = (self.live_map.as_mut(), &self.live_attrs) {
-            if m.stars == 0.0 {
-                m.stars = a.stars();
-            }
+        };
+        self.live_pp = rosu_pp::Beatmap::from_path(&chart.path)
+            .ok()
+            .map(|beatmap| {
+                let attrs = rosu_pp::Difficulty::new().calculate(&beatmap);
+                Arc::new(live::PpMap { beatmap, attrs })
+            });
+        if let (0.0, Some(p)) = (map.stars, &self.live_pp) {
+            map.stars = p.attrs.stars();
         }
+        self.live_map = Some(Arc::new(map));
         let mut opts = self.play_options();
         opts.rate = rate;
         self.play = Some(play::Play::new(chart, audio, opts));
@@ -1588,49 +1589,7 @@ e.g. the \"delete this\" entries map packs include",
         self.live_sent = std::time::Instant::now();
         let (screen, play) = match &self.play {
             Some(p) => {
-                let mut st = p.live();
-                if let Some(attrs) = &self.live_attrs {
-                    let c = st.counts;
-                    let pp = |c: [u32; 6]| {
-                        rosu_pp::Performance::new(attrs.clone())
-                            .lazer(false)
-                            .n_geki(c[0])
-                            .n300(c[1])
-                            .n_katu(c[2])
-                            .n100(c[3])
-                            .n50(c[4])
-                            .misses(c[5])
-                            .calculate()
-                            .pp()
-                    };
-                    let judged: u32 = c.iter().sum();
-                    let total = self.live_map.as_ref().map_or(judged, |m| m.notes);
-                    // pp so far: the part of the map played so far, as if it ended there.
-                    if self.live_pp.0 != c {
-                        let now = match &self.live_beatmap {
-                            Some(m) if judged > 0 => rosu_pp::Performance::new(m)
-                                .lazer(false)
-                                .passed_objects(judged)
-                                .n_geki(c[0])
-                                .n300(c[1])
-                                .n_katu(c[2])
-                                .n100(c[3])
-                                .n50(c[4])
-                                .misses(c[5])
-                                .calculate()
-                                .pp(),
-                            _ => 0.0,
-                        };
-                        self.live_pp = (c, now);
-                    }
-                    st.pp = self.live_pp.1;
-                    // If the rest is all MAX and the misses had been 300s.
-                    let mut fc = c;
-                    fc[1] += fc[5];
-                    fc[5] = 0;
-                    fc[0] += total.saturating_sub(judged);
-                    st.pp_fc = pp(fc);
-                }
+                let st = p.live();
                 let screen = if p.results.is_some() {
                     live::Screen::Results
                 } else {
@@ -1640,18 +1599,18 @@ e.g. the \"delete this\" entries map packs include",
             }
             None => (live::Screen::Library, None),
         };
-        self.live.update(&live::Snapshot {
+        self.live.update(live::Snapshot {
             screen,
             player: "josu".into(),
             map: self.live_map.clone(),
             play,
+            pp: self.live_pp.clone(),
         });
     }
 
     fn start_demo(&mut self) {
         self.live_map = None;
-        self.live_attrs = None;
-        self.live_beatmap = None;
+        self.live_pp = None;
         let mut p = play::Play::new(play::demo_chart(), None, self.play_options());
         p.audio_note = Some("Skin test: no music".into());
         self.play = Some(p);
@@ -2439,6 +2398,9 @@ e.g. the \"delete this\" entries map packs include",
                         "Refresh ratings when josu opens (only new maps are analyzed)",
                     );
                     ui.end_row();
+                    ui.label("Window");
+                    ui.checkbox(&mut self.settings.fullscreen, "Fullscreen, borderless (F11)");
+                    ui.end_row();
                     ui.label("Overlays");
                     match self.live.status() {
                         Ok(ports) if ports.contains(&live::PORT) => ui.label(
@@ -2486,7 +2448,21 @@ e.g. the \"delete this\" entries map packs include",
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll();
+        // Rating holds while you play, so it can't take the CPU from the
+        // player; it goes on from the results screen.
+        let playing = self.play.as_ref().is_some_and(|p| p.results.is_none());
+        josu_core::pause::set(playing);
+        if !playing {
+            self.poll();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.settings.fullscreen = !self.settings.fullscreen;
+            let _ = self.settings.save();
+        }
+        if self.fullscreen != self.settings.fullscreen {
+            self.fullscreen = self.settings.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        }
         let mut new_scores = false;
         while let Ok(s) = self.score_rx.try_recv() {
             self.scores.push(s);

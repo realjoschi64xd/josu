@@ -173,7 +173,10 @@ fn resolve(
                 .map(|part| {
                     s.spawn(move || {
                         part.iter()
-                            .map(|&i| (i, read(&files_ref[i].path)))
+                            .map(|&i| {
+                                crate::pause::wait();
+                                (i, read(&files_ref[i].path))
+                            })
                             .collect::<Vec<_>>()
                     })
                 })
@@ -266,6 +269,7 @@ fn convert_all(
                 s.spawn(move || {
                     let mut out = Vec::new();
                     for p in part {
+                        crate::pause::wait();
                         for (key, text) in convert(p) {
                             let dest = out_dir.join(format!("{:016x}.osu", crate::sm::fnv(&key)));
                             if fs::read(&dest).ok().as_deref() != Some(text.as_bytes())

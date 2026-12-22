@@ -6,6 +6,7 @@ pub mod danov;
 pub mod ffi;
 pub mod library;
 pub mod osu;
+pub mod pause;
 pub mod qua;
 pub mod rate;
 pub mod sm;

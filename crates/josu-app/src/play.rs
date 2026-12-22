@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Rounding, Stroke, Vec2};
 
 use crate::chart::Chart;
+use crate::keys::KeyTimes;
 use crate::skin::{self, Skin, Textures, KEYS};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -511,7 +512,14 @@ pub struct Play {
     clock_origin: Instant,
     /// Last position the sink reported (it only advances in steps).
     last_pos: Option<f64>,
-    last_frame: Instant,
+    /// When the current frame was due.
+    frame_due: Instant,
+    /// When the play keys really moved (None if that can't be read).
+    key_times: Option<KeyTimes>,
+    /// Scroll position of every note's start and end, and whether the scroll
+    /// never runs backwards.
+    note_pos: Vec<(f64, f64)>,
+    monotonic: bool,
     lead_in: f64,
     audio: Option<(rodio::OutputStream, rodio::Sink)>,
     audio_started: bool,
@@ -520,6 +528,28 @@ pub struct Play {
     end_time: f64,
     pub results: Option<Results>,
     speed_note: Option<Instant>,
+}
+
+/// The player draws at most this often: vsync is off (it delays the picture
+/// by a refresh or more), so something has to cap the frame rate.
+const FRAME: Duration = Duration::from_micros(1000);
+
+/// Wait until `due` and return it (or now, when it has already passed).
+/// Windows wakes a sleeping thread around half a millisecond late, so the
+/// last stretch is spent spinning.
+fn pace(due: Instant) -> Instant {
+    const SLACK: Duration = Duration::from_micros(700);
+    let now = Instant::now();
+    if now >= due {
+        return now;
+    }
+    if due - now > SLACK {
+        std::thread::sleep(due - now - SLACK);
+    }
+    while Instant::now() < due {
+        std::hint::spin_loop();
+    }
+    due
 }
 
 impl Play {
@@ -580,6 +610,15 @@ impl Play {
                 m.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
         }
+        // Worked out once: a map can have tens of thousands of speed changes.
+        let pos = |t: f64| if opts.sv { chart.pos(t) } else { t };
+        let note_pos = chart
+            .notes
+            .iter()
+            .map(|n| (pos(n.start), pos(n.end.unwrap_or(n.start))))
+            .collect();
+        let monotonic = !opts.sv || chart.monotonic();
+        let key_times = KeyTimes::start(&opts.keys);
         Play {
             mines,
             next_mine: [0; KEYS],
@@ -625,7 +664,10 @@ impl Play {
             audio,
             audio_started: false,
             last_pos: None,
-            last_frame: Instant::now(),
+            frame_due: Instant::now(),
+            key_times,
+            note_pos,
+            monotonic,
             audio_note,
             remaining: n,
             results: None,
@@ -633,9 +675,18 @@ impl Play {
         }
     }
 
-    /// Position in the music (ms), negative during the lead-in.
+    /// Position in the music (ms) at a moment, negative during the lead-in.
+    fn clock_at(&self, at: Instant) -> f64 {
+        let ms = if at >= self.clock_origin {
+            (at - self.clock_origin).as_secs_f64() * 1000.0
+        } else {
+            (self.clock_origin - at).as_secs_f64() * -1000.0
+        };
+        ms - self.lead_in
+    }
+
     fn audio_clock(&self) -> f64 {
-        self.clock_origin.elapsed().as_secs_f64() * 1000.0 - self.lead_in
+        self.clock_at(Instant::now())
     }
 
     /// Time presses are judged at: music position minus the offset.
@@ -1027,26 +1078,25 @@ impl Play {
             return self.results_ui(ui);
         }
         ctx.request_repaint();
-        // vsync is off (it delays the picture by a refresh or more), so cap the
-        // frame rate at about 1000 fps instead of spinning.
-        let since = self.last_frame.elapsed();
-        if since < Duration::from_micros(1000) {
-            std::thread::sleep(Duration::from_micros(1000) - since);
-        }
-        self.last_frame = Instant::now();
+        self.frame_due = pace(self.frame_due + FRAME);
 
         self.sync_audio();
-        let t = self.now();
-        let shown = self.audio_clock();
+        let frame = Instant::now();
+        let shown = self.clock_at(frame);
+        let t = shown - self.opts.offset_ms;
 
-        // Input. egui hands events over once per frame, so a press is timed at
-        // the frame it arrives in (about 1 ms late with vsync off).
-        let events = ctx.input(|i| i.events.clone());
+        // Input. egui hands events over once per frame; the key listener says
+        // when in between the key really moved. Without it, it's this frame.
+        let (events, focused) = ctx.input(|i| (i.events.clone(), i.focused));
+        if let (false, Some(k)) = (focused, &mut self.key_times) {
+            k.clear();
+        }
         let mut exit = false;
         let mut skip = false;
         for ev in events {
             if let egui::Event::Key {
                 key,
+                physical_key,
                 pressed,
                 repeat,
                 ..
@@ -1056,6 +1106,11 @@ impl Play {
                     continue;
                 }
                 if let Some(col) = self.opts.keys.iter().position(|k| *k == key) {
+                    let at = self
+                        .key_times
+                        .as_mut()
+                        .and_then(|k| k.take(physical_key.unwrap_or(key), pressed, frame));
+                    let t = at.map_or(t, |at| self.clock_at(at) - self.opts.offset_ms);
                     if pressed {
                         self.press(col, t);
                     } else {
@@ -1146,7 +1201,8 @@ impl Play {
         let pos = |time: f64| if sv { self.chart.pos(time) } else { time };
         let now = pos(t);
         let y_of = |time: f64| hit_y - ((pos(time) - now) / self.opts.scroll_ms) as f32 * span;
-        let monotonic = !sv || self.chart.monotonic();
+        let y_at = |p: f64| hit_y - ((p - now) / self.opts.scroll_ms) as f32 * span;
+        let monotonic = self.monotonic;
         let mut light = [0.0f32; KEYS];
         for c in 0..KEYS {
             if let Some(at) = self.light[c] {
@@ -1222,7 +1278,8 @@ impl Play {
             let start_idx = self.next[c];
             for &i in &self.by_col[c][start_idx..] {
                 let n = &self.chart.notes[i];
-                if pos(n.start) > horizon {
+                let (start_pos, end_pos) = self.note_pos[i];
+                if start_pos > horizon {
                     if monotonic {
                         break;
                     }
@@ -1232,10 +1289,10 @@ impl Play {
                     continue;
                 }
                 let held = self.holding[c] == Some(i);
-                let head_y = if held { hit_y } else { y_of(n.start) };
+                let head_y = if held { hit_y } else { y_at(start_pos) };
                 match n.end {
-                    Some(end) => {
-                        let tail_y = y_of(end).max(full.top() - 50.0);
+                    Some(_) => {
+                        let tail_y = y_at(end_pos).max(full.top() - 50.0);
                         draw_ln(&painter, skin, tex, c, r, head_y, tail_y, scale);
                         if self.roll[i] {
                             // Start above the head note (skin images can be taller than note_height).
@@ -1258,7 +1315,7 @@ impl Play {
                             // it even while the head sits on the hit line.
                             let u = r.width() / 64.0;
                             let d = (32.0 * u / span) as f64 * self.opts.scroll_ms;
-                            let p0 = pos(n.start);
+                            let p0 = start_pos;
                             let top_of_head = head_y - head_h - 2.0;
                             let first = ((hit_y - top_of_head) / span) as f64 * self.opts.scroll_ms
                                 + now
@@ -2248,6 +2305,82 @@ mod tests {
             rate_pitch: false,
         };
         Play::new(chart, None, opts)
+    }
+
+    /// A press is judged when the key moved, not when its frame came around.
+    #[cfg(windows)]
+    #[test]
+    fn presses_are_judged_when_made() {
+        let mut p = special_play(false);
+        // The first note (1000 ms) was pressed 4 ms late, 30 ms ago.
+        let now = Instant::now();
+        p.lead_in = 0.0;
+        p.audio_started = true;
+        p.clock_origin = now - Duration::from_millis(1034);
+        p.key_times = Some(KeyTimes::heard(&[crate::keys::Stamp {
+            scan: 0x20,
+            down: true,
+            at: now - Duration::from_millis(30),
+        }]));
+        let input = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: Key::D,
+                physical_key: Some(Key::D),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let (skin, tex) = (Skin::default(), Textures::default());
+        let _ = egui::Context::default().run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                p.ui(ui, &skin, &tex);
+            });
+        });
+        assert_eq!(p.all_errors.len(), 1);
+        assert!((p.all_errors[0] - 4.0).abs() < 0.01, "{:?}", p.all_errors);
+    }
+
+    /// Runs the player's real frame loop without a window and prints how it
+    /// keeps its pace: JOSU_TEST_FRAMES=1 with --nocapture.
+    #[test]
+    fn frame_pace() {
+        if std::env::var_os("JOSU_TEST_FRAMES").is_none() {
+            return;
+        }
+        for changes in [0, 30_000] {
+            let mut p = special_play(false);
+            p.chart.scroll = (0..changes)
+                .map(|i| crate::chart::Seg {
+                    time: i as f64,
+                    pos: i as f64,
+                    mult: 1.0,
+                })
+                .collect();
+            let ctx = egui::Context::default();
+            let (skin, tex) = (Skin::default(), Textures::default());
+            let mut times = Vec::new();
+            let mut last = Instant::now();
+            for _ in 0..1500 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        p.ui(ui, &skin, &tex);
+                    });
+                });
+                times.push(last.elapsed().as_secs_f64() * 1000.0);
+                last = Instant::now();
+            }
+            times.drain(..100);
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{changes} speed changes: mean {mean:.3} ms, median {:.3}, 99% {:.3}",
+                times[times.len() / 2],
+                times[times.len() * 99 / 100]
+            );
+        }
     }
 
     /// Seeking works for the audio file in JOSU_TEST_AUDIO (skipped when unset).
